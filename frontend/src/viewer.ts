@@ -1,6 +1,7 @@
 import { t } from './i18n.js';
 import { api, type ApiError, type Comparison, type Metadata, type ViewState, type PanelState, type RenderQuality } from './api';
 import { VideoFrames } from './video';
+import { VideoPlayback } from './video-playback';
 import { MediaMemoryError, withMediaMemory } from './media-memory';
 import { GpuEffects } from './gpu-effects.js';
 import { layoutShape, makeViewState, panelPlan, slotAssets, slotVideoAssets, pageInfo, orderedGroupIndices, isRawPath, rawSettingsKey, imageDisplayQuality } from './state.js';
@@ -36,6 +37,9 @@ export class Viewer {
   private videos=new Map<string,VideoFrames>();
   private videoAssetIds=new Map<string,string>();
   private videoPlaying = false;
+  private nativePlayback:VideoPlayback|null=null;
+  private restoringVideoFrame=false;
+  get nativeVideoPlaying() { return this.videoPlaying&&this.nativePlayback!==null; }
   private preloadNextVideo = false;
   private videoPreload: AbortController | null = null;
   private preloadedVideos = new Map<string, Picture>();
@@ -72,6 +76,7 @@ export class Viewer {
   }
   private controller = new AbortController();
   toggleHistogram() {
+    if(this.nativePlayback)this.pauseForVideoInteraction();
     this.showHistogram=!this.showHistogram;
     this.paint();
     if(this.videoPreviewNeedsUpgrade())this.refresh(0);
@@ -293,7 +298,47 @@ export class Viewer {
   setVideoPlaying(playing: boolean) {
     if(this.videoPlaying===playing)return;
     this.videoPlaying=playing;
-    if(!playing && this.videoPreviewNeedsUpgrade())this.refresh(0);
+    if(!playing && this.nativePlayback && !this.restoringVideoFrame) {
+      this.nativePlayback.pause();
+      if(this.nativePlayback.visible||this.context?.state.video_frame!==this.state.video_frame) {
+        this.restoringVideoFrame=true;
+        this.networkKey='';this.loading=true;this.canvas.dataset.ready='false';this.refresh(0);
+      } else this.closeNativePlayback();
+    } else if(!playing && this.videoPreviewNeedsUpgrade())this.refresh(0);
+  }
+  beginNativePlayback(start:number,end:number) {
+    if(!this.videoPlaying||!this.videoPreviewMode()||this.nativePlayback||this.loading)return null;
+    const lanes=this.ids.flatMap((id,slot)=>{
+      const source=id?this.videos.get(id):null,meta=source?.metadata;
+      return id&&source&&meta?[{slot,source:source.playbackSource(),timestamps:source.timestamps,
+        offset:this.videoFrameOffset(id,this.state),width:meta.width,height:meta.height}]:[];
+    });
+    if(lanes.length!==this.ids.filter(Boolean).length||!VideoPlayback.compatible(lanes,start,end))return null;
+    clearTimeout(this.timer);
+    this.cancelVideoPreload();
+    const playback=this.nativePlayback=new VideoPlayback(lanes);
+    this.canvas.before(playback.layer);
+    this.paint();
+    return playback;
+  }
+  showNativeVideoFrame(index:number) {
+    const playback=this.nativePlayback;
+    if(!playback||this.restoringVideoFrame)return;
+    this.state.video_frame=index;
+    if(!playback.visible){playback.visible=true;this.paint();}
+  }
+  async hideNativeVideo() {
+    const playback=this.nativePlayback;
+    if(!playback||this.restoringVideoFrame||!playback.visible)return;
+    // Hold the native view until all lanes have the last synchronized frame on the canvas.
+    await this.load(playback);
+    if(this.nativePlayback===playback&&!this.restoringVideoFrame){playback.visible=false;this.paint();}
+  }
+  setNativeVideoSpeed(speed:number) {
+    this.nativePlayback?.players.forEach(({video})=>{video.playbackRate=speed;});
+  }
+  private closeNativePlayback() {
+    this.nativePlayback?.close();this.nativePlayback=null;this.restoringVideoFrame=false;
   }
   private pauseForVideoInteraction() {
     this.cancelVideoPreload();
@@ -341,6 +386,7 @@ export class Viewer {
   }
   /** Return to the picker releases decoded resources; the saved view can resume. */
   suspend() {
+    this.closeNativePlayback();
     this.suspended=true;this.videoPlaying=false;this.memoryBlocked=false;this.blockedFrameCounts=null;
     this.preloadNextVideo=false;this.cancelVideoPreload();
     this.cancelPointer();
@@ -364,6 +410,8 @@ export class Viewer {
     const nextIds=videoSlots?.map(slot=>slot?.key??null)??slotAssets(comparison,state);
     const sameComparison=comparison?.id===this.comparison?.id&&share===this.share;
     const sourcesChanged=!sameComparison || JSON.stringify(nextIds)!==JSON.stringify(this.ids);
+    const frameChanged=comparison?.media_kind==='video'&&(state.video_frame!==this.state.video_frame||JSON.stringify(state.video_offsets)!==JSON.stringify(this.state.video_offsets));
+    if(this.nativePlayback&&!this.restoringVideoFrame&&(sourcesChanged||frameChanged||!this.videoPreviewMode(state)))this.pauseForVideoInteraction();
     const newVideoPage=this.suspended || sourcesChanged;
     if(!sameComparison)this.suspend();
     this.suspended=false;
@@ -371,6 +419,7 @@ export class Viewer {
     const rawVisible=nextIds.some((id:string|null)=>id&&(isRawPath(comparison?.assets[id]?.path)||isRawPath(comparison?.assets[id]?.name)));
     const resetSelection=comparison?.id!==this.comparison?.id || share!==this.share || state.layout!==this.state.layout || state.group_index!==this.state.group_index || state.grouping!==this.state.grouping || state.natural_sort!==this.state.natural_sort || JSON.stringify(nextIds)!==JSON.stringify(this.ids);
     if(sourcesChanged || rawChanged&&rawVisible) {
+      this.closeNativePlayback();
       // Keep only the last viewed page for fast back/forward; no personal byte cap.
       this.previousPage=this.personal&&sameComparison&&!rawChanged?new Set([...this.images.values(),...this.diffs.values()].filter(p=>!('displayWidth' in p.bitmap)).map(p=>p.key)):new Set();
       for(const [id,video] of this.videos)if(comparison?.id!==this.comparison?.id||share!==this.share||!nextIds.includes(id)){video.dispose();this.videos.delete(id);this.meta.delete(id);}
@@ -379,16 +428,15 @@ export class Viewer {
       this.images.clear();this.diffs.clear();this.diffTokens.clear();this.errors.clear();this.clearHistograms();
     }
     if(rawChanged)for(const [id,m] of this.meta)if(m.format==='raw')this.meta.delete(id);
-    const frameChanged=comparison?.media_kind==='video'&&(state.video_frame!==this.state.video_frame||JSON.stringify(state.video_offsets)!==JSON.stringify(this.state.video_offsets));
     if(newVideoPage) {
       this.cancelVideoPreload();
       this.preloadNextVideo=comparison?.media_kind==='video';
     } else if(frameChanged && !this.videoPlaying) {
-      if(this.videoPreload){this.controller.abort();++this.token;this.context=null;}
       this.cancelVideoPreload();this.preloadNextVideo=false;
     }
     // A rapid seek can return to the loaded frame before the scheduled load runs.
-    if(frameChanged||this.memoryBlocked){this.networkKey='';this.loading=true;}
+    if(frameChanged&&this.loading){this.controller.abort();++this.token;this.context=null;}
+    if(frameChanged||this.memoryBlocked){this.networkKey='';this.loading=true;this.canvas.dataset.ready='false';}
     this.comparison=comparison; this.state=structuredClone(state); this.share=share;
     this.ids=nextIds;
     this.videoAssetIds.clear();
@@ -402,7 +450,7 @@ export class Viewer {
     if(!frameChanged)this.paint();
     this.refresh(0);
   }
-  hold(direction: 'left' | 'right' | 'up' | 'down' | 'seq-prev' | 'seq-next' | null) { if(this.held===direction)return;this.held=direction; this.paint(); this.refresh(0); }
+  hold(direction: 'left' | 'right' | 'up' | 'down' | 'seq-prev' | 'seq-next' | null) { if(this.held===direction)return;if(this.nativePlayback)this.pauseForVideoInteraction();this.held=direction; this.paint(); this.refresh(0); }
   setEdgeDiff(on: boolean) { this.edgeDiff=on; this.paint(); void this.ensureDiffs(); }
   select(index: number | null) {
     this.selectedIndex=index!==null && this.ids[index]?index:null;
@@ -529,10 +577,10 @@ export class Viewer {
     const point=this.matrix(sourceIndex>=0?sourceIndex:index,cell).inverse().transformPoint({x,y});
     return {index,cell,sourceIndex,wx:point.x,wy:point.y};
   }
-  private videoPreviewMode() {
+  private videoPreviewMode(state=this.state) {
     return this.comparison?.media_kind==='video' &&
-      this.state.mode==='split' && this.held===null && this.selectedIndex===null && !this.showHistogram &&
-      this.state.channel==='rgb' && this.state.exposure===0 && this.state.gamma===1;
+      state.mode==='split' && this.held===null && this.selectedIndex===null && !this.showHistogram &&
+      state.channel==='rgb' && state.exposure===0 && state.gamma===1;
   }
   private videoPreviewWidths(preloading=false) {
     const widths = new Map<string, number>();
@@ -567,7 +615,7 @@ export class Viewer {
       this.loading=true;this.canvas.dataset.ready='false';
     }
     clearTimeout(this.timer);
-    this.timer=window.setTimeout(()=>void this.load(),delay);
+    if(!this.nativePlayback||this.restoringVideoFrame)this.timer=window.setTimeout(()=>void this.load(),delay);
   }
   private cancelVideoPreload() {
     this.videoPreload?.abort();this.videoPreload=null;
@@ -591,15 +639,16 @@ export class Viewer {
     },preload.signal);
     if(this.videoPreload===preload)this.videoPreload=null;
   }
-  private async load() {
-    if(this.suspended||this.destroyed)return;
+  private async load(keepNative?:VideoPlayback) {
+    if(this.suspended||this.destroyed||(this.nativePlayback&&!this.restoringVideoFrame&&this.nativePlayback!==keepNative))return;
     const state=structuredClone(this.state);
     const requestIds=new Set(this.ids.filter((id):id is string=>!!id));
     const hasRaw=[...requestIds].some(id=>this.isRawAsset(id));
-    const full=true,size=1024,videoWidths=this.videoPreviewWidths();
+    const full=true,size=1024;
+    const videoWidths=keepNative||this.restoringVideoFrame?new Map<string,number>():this.videoPreviewWidths();
     // Every quality loads the complete image once; pan/zoom stays in Canvas.
     const key=JSON.stringify([this.comparison?.id,this.share,[...requestIds],state.quality,this.localImages,size,full,hasRaw?rawSettingsKey(state.raw):null,state.video_frame,state.video_offsets,[...videoWidths]]);
-    if (key===this.networkKey) { await this.ensureDiffs(); return; }
+    if (key===this.networkKey) { if(!this.loading)await this.ensureDiffs(); return; }
     const preloadNext=this.preloadNextVideo;
     this.preloadNextVideo=false;
     this.cancelVideoPreload();
@@ -634,10 +683,13 @@ export class Viewer {
       if(!video&&context.token===this.token) {this.paint();this.metadataChange();}
     },context.signal);
     if(context.token!==this.token) return;
-    if(video){this.images=pictures;this.diffs.clear();this.diffTokens.clear();}
+    if(video) {
+      this.images=pictures;this.diffs.clear();this.diffTokens.clear();
+      if(this.nativePlayback&&(this.nativePlayback!==keepNative||this.restoringVideoFrame))this.closeNativePlayback();
+    }
     await this.ensureDiffs(false);
     if(context.token!==this.token) return;
-    if(preloadNext && video && !this.errors.size && this.videoPreviewMode() &&
+    if(preloadNext && video && !this.nativePlayback && !this.errors.size && this.videoPreviewMode() &&
        this.ids.every(id=>!id || this.videoFrameIndex(id,context.state)===this.videoFrameIndex(id,this.state)) &&
        [...this.videos.values()].some(v=>v.canUseLocalDecoder)) {
       this.paint();
@@ -648,6 +700,7 @@ export class Viewer {
     this.paint(); this.trim();if(this.comparison?.media_kind==='video')this.selectionChange();
   }
   private stopForMemory(error: Error) {
+    this.closeNativePlayback();
     this.controller.abort();++this.token;this.context=null;
     this.cancelVideoPreload();
     this.memoryBlocked=true;
@@ -664,7 +717,7 @@ export class Viewer {
     if(!m && this.comparison?.media_kind==='video') {
       let video=this.videos.get(id);
       if(!video){video=VideoFrames.asset(this.comparison.assets[this.assetId(id)],context.share,this.personal);this.videos.set(id,video);}
-      await video.init();if(context.signal.aborted)throw abortError();m=video.metadata!;this.meta.set(id,m);
+      await video.init();if(context.signal.aborted||!video.metadata)throw abortError();m=video.metadata;this.meta.set(id,m);
     }
     if(!m) {
       m=await api.metadata(id,context.share,context.signal,this.isRawAsset(id)?context.state.raw:undefined);
@@ -819,7 +872,17 @@ export class Viewer {
         return p && (!p.reducedVideo || previewFits)?p:null;
       };
       const first=picture(plan.left),second=picture(plan.right);
-      if(plan.kind==='missing') message=t('缺图');
+      const native=this.nativePlayback?.players.find(player=>player.slot===i);
+      if(native) {
+        const panel=this.state.panels[i],cover=view.x===0&&view.y===0&&view.width===native.width&&view.height===native.height&&
+          geometry.scale===geometry.scaleY&&!panel?.rotation&&!panel?.flip_x&&!panel?.flip_y;
+        const matrix=cover?'':this.matrix(i,cell).preMultiplySelf(new DOMMatrix().translate(-x,-y)).toString();
+        Object.assign(native.clip.style,{left:x+'px',top:y+'px',width:width+'px',height:height+'px'});
+        Object.assign(native.video.style,{width:(cover?width:native.width)+'px',height:(cover?height:native.height)+'px',
+          objectFit:cover?'cover':'fill',transform:matrix});
+      }
+      if(native&&this.nativePlayback?.visible)ctx.clearRect(x,y,width,height);
+      else if(plan.kind==='missing') message=t('缺图');
       else if(this.memoryBlocked&&ownId)message=this.errors.get(ownId)||'';
       else if(plan.kind==='diff' && plan.left && plan.right) {
         const pair=this.pairKey(plan.left,plan.right),diff=this.diffs.get(pair);

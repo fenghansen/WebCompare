@@ -118,6 +118,7 @@ export const english = {
   "请先完成当前文件操作，或取消上传": "Finish the current file operation or cancel the upload first.",
   "暂停": "Pause",
   "播放": "Play",
+  "连续播放 · 浏览器解码": "Continuous playback · browser decoding",
   "视频逐帧控制": "Video frame controls",
   "上一帧": "Previous frame",
   "第 {0} 格": "Panel {0}",

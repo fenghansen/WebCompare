@@ -25,6 +25,7 @@ let shortcuts:Root[]=[],areas:Area[]=[],home='',browse:BrowseResult|null=null,se
 let pendingBrowse:string|null=null;
 let mediaKind:'image'|'video'='image';
 let playing=false,playTimer=0,playSpeed=1,loopVideo=false,playGeneration=0;
+let nativePlay:AbortController|null=null;
 let state=makeViewState() as ViewState;
 let rawDraft:RawSettings=normalizeRawSettings() as RawSettings,rawDraftKey='';
 let shareId=location.pathname.match(/^\/s\/([^/]+)$/)?.[1];
@@ -249,7 +250,7 @@ async function fullscreen() {
 }
 async function snapshot() {
   const source=viewer,original=comparison;
-  if(mediaKind==='video'){stopVideo();await source?.settled();if(source!==viewer||original!==comparison)return;}
+  if(mediaKind==='video'){stopVideo();await source?.settled();if(source!==viewer||original!==comparison||playing)return;}
   viewer?.canvas.toBlob(blob=>{
     if(!blob)return;
     const a=el('a');a.href=URL.createObjectURL(blob);a.download=`webcompare-page-${state.group_index+1}.png`;a.click();
@@ -509,6 +510,7 @@ async function openShare() {
 function shell(preserveViewer=false) {
   configureLocalDecoder(session?.local_nvdec && decoderChoice==='auto'?session.csrf:undefined);
   if(view!=='compare'&&immersive)void fullscreen();
+  if(playing)stopVideo();
   if(!preserveViewer){viewer?.destroy();viewer=null;}
   app.replaceChildren();
   const root=el('div',undefined,'app view-'+view),top=el('header',undefined,'topbar');
@@ -605,7 +607,10 @@ async function switchMedia(next:'image'|'video') {
   browse=null;view='pick';shareId=undefined;++browseToken;history.replaceState(null,'','/');
   shell();render();if(path)await browseAt(path);
 }
-function stopVideo() { playing=false;viewer?.setVideoPlaying(false);++playGeneration;clearTimeout(playTimer);refreshVideoControls(); }
+function stopVideo() {
+  playing=false;nativePlay?.abort();nativePlay=null;
+  viewer?.setVideoPlaying(false);++playGeneration;clearTimeout(playTimer);refreshVideoControls();refreshDecoderControls();
+}
 function frameTarget(index:number) {
   const selected=viewer?.selectedIndex,info=viewer?.videoInfo()||[];
   if(selected!==null&&selected!==undefined&&info[selected]) {
@@ -617,7 +622,7 @@ function frameTarget(index:number) {
 function videoStart() {return Math.max(0,...(viewer?.videoInfo()||[]).filter(Boolean).map(item=>-item!.offset));}
 function videoLimit() {
   const items=(viewer?.videoInfo()||[]).filter(Boolean);
-  return Math.max(1,Math.min(...items.map(item=>item!.count-item!.offset)));
+  return items.length?Math.max(1,Math.min(...items.map(item=>item!.count-item!.offset))):1;
 }
 function stepFrame(delta:number) {
   const selected=viewer?.selectedIndex,info=viewer?.videoInfo()||[];
@@ -625,13 +630,60 @@ function stepFrame(delta:number) {
   frameTarget((selected!==null&&selected!==undefined?info[selected]?.frame||0:state.video_frame||0)+delta);
 }
 async function playNext(generation=playGeneration,deadline=performance.now()) {
-  if(!playing||!viewer)return;
-  await viewer.settled();if(!playing||!viewer||generation!==playGeneration)return;
-  if(viewer.videoMemoryBlocked){stopVideo();return;}
-  if((state.video_frame||0)>=videoLimit()-1){if(loopVideo){update({video_frame:videoStart()});playTimer=window.setTimeout(()=>void playNext(generation),100);return;}else{stopVideo();return;}}
-  const nextDeadline=Math.max(performance.now(),deadline+Math.max(16,viewer.videoDelay()/playSpeed));
-  update({video_frame:(state.video_frame||0)+1});
+  const source=viewer;
+  if(!source||!playing||generation!==playGeneration)return;
+  await source.settled();
+  if(!playing||generation!==playGeneration||source!==viewer)return;
+  if(source.videoMemoryBlocked){stopVideo();return;}
+  if((state.video_frame||0)>=videoLimit()-1){
+    if(loopVideo&&videoStart()<videoLimit()-1){update({video_frame:videoStart()});playTimer=window.setTimeout(()=>void playNext(generation),100);}
+    else stopVideo();
+    return;
+  }
+  const nextDeadline=Math.max(performance.now(),deadline+Math.max(16,source.videoDelay()/playSpeed));
+  update({video_frame:Math.max(videoStart(),(state.video_frame||0)+1)});
   playTimer=window.setTimeout(()=>void playNext(generation,nextDeadline),Math.max(0,nextDeadline-performance.now()));
+}
+async function playVideo() {
+  const source=viewer,generation=playGeneration;
+  if(!source){stopVideo();return;}
+  await source.settled();
+  if(!playing||generation!==playGeneration||source!==viewer)return;
+  if(source.videoMemoryBlocked){stopVideo();return;}
+  const start=videoStart(),end=videoLimit()-1;
+  let frame=Math.max(start,state.video_frame||0);
+  if(start>=end||(frame>=end&&!loopVideo)){stopVideo();return;}
+  if(frame>=end)frame=start;
+  const playback=source.beginNativePlayback(start,end);
+  if(!playback){void playNext(generation);return;}
+  const controller=nativePlay=new AbortController(),signal=controller.signal;
+  source.setNativeVideoSpeed(playSpeed);refreshDecoderControls();
+  let controlTime=-Infinity,stalledAt=-1;
+  try {
+    while(!signal.aborted) {
+      const completed=await playback.play(frame,end,signal,index=>{
+        state.video_frame=index;source.showNativeVideoFrame(index);
+        const now=performance.now();
+        if(index===start||index===end||now-controlTime>=100){controlTime=now;refreshVideoControls();}
+      });
+      if(!completed) {
+        frame=state.video_frame??frame;
+        if(frame<=stalledAt)throw new Error('Native video playback stalled');
+        stalledAt=frame;await source.hideNativeVideo();
+        continue;
+      }
+      if(!loopVideo)break;
+      frame=start;stalledAt=-1;await source.hideNativeVideo();
+    }
+    if(!signal.aborted)stopVideo();
+  } catch {
+    if(signal.aborted)return;
+    controller.abort();nativePlay=null;
+    source.setVideoPlaying(false);refreshDecoderControls();
+    await source.settled();
+    if(!playing||generation!==playGeneration||source!==viewer)return;
+    source.setVideoPlaying(true);void playNext(generation);
+  }
 }
 function videoControlState() {
   const ids=slotAssets(comparison,state) as (string|null)[];
@@ -690,7 +742,7 @@ function videoControls() {
     else {
       viewer?.select(null);playing=true;viewer?.setVideoPlaying(true);
       if(viewer?.videoMemoryBlocked)update({video_frame:state.video_frame||0});
-      void playNext();
+      void playVideo();
     }
     refreshVideoControls();
   },'video-play');
@@ -702,7 +754,7 @@ function videoControls() {
   row.append(frame,el('span',undefined,'video-count'),btn(t('下一帧'),()=>{stopVideo();stepFrame(1);}));
   const seek=el('input',undefined,'video-frame-progress');seek.type='range';seek.setAttribute('aria-label',t('视频帧进度'));seek.onchange=()=>{const target=Number(seek.value);stopVideo();frameTarget(target);seek.value=String(videoControlState().current);};row.append(seek);
   const offset=el('input',undefined,'video-frame-offset');offset.type='number';offset.setAttribute('aria-label',t('当前视频帧偏移'));offset.onchange=()=>{const target=(state.video_frame||0)+Number(offset.value);stopVideo();frameTarget(target);offset.value=String(videoControlState().item?.offset??0);};row.append(labelled(t('偏移帧'),offset));
-  const speed=el('select');speed.setAttribute('aria-label',t('视频播放速度'));for(const rate of [.25,.5,1,2]){const option=el('option',rate+'×');option.value=String(rate);option.selected=rate===playSpeed;speed.append(option);}speed.onchange=()=>{playSpeed=Number(speed.value);};
+  const speed=el('select');speed.setAttribute('aria-label',t('视频播放速度'));for(const rate of [.25,.5,1,2]){const option=el('option',rate+'×');option.value=String(rate);option.selected=rate===playSpeed;speed.append(option);}speed.onchange=()=>{playSpeed=Number(speed.value);viewer?.setNativeVideoSpeed(playSpeed);};
   const loop=el('input');loop.type='checkbox';loop.checked=loopVideo;loop.onchange=()=>{loopVideo=loop.checked;};row.append(labelled(t('速度'),speed),labelled(t('循环'),loop));
   row.append(btn(t('帧对齐归零'),()=>{stopVideo();update({video_frame:0,video_offsets:{}});}));
   refreshVideoControls(row);
@@ -755,7 +807,7 @@ function paintQualityStatus() {
   quality.textContent=(currentPageHasRaw()?t('RAW 显示 RGB · '):'')+(state.quality==='auto'?t('自适应 · '):'')+description;
 }
 function update(patch:Partial<ViewState>) {
-  if(mediaKind==='video'&&['group_index','layout','grouping','natural_sort','transposed'].some(key=>key in patch))stopVideo();
+  if(mediaKind==='video'&&(nativePlay||['group_index','layout','grouping','natural_sort','transposed'].some(key=>key in patch)))stopVideo();
   const previous=state.group_index;
   const patched={...state,...patch};
   if(patch.layout&&patch.layout!==state.layout&&!comparison?.groups?.length){ // 普通清单换布局保持当前第一张图
@@ -1624,7 +1676,7 @@ function rail() {
 }
 async function showGif() {
   const source=viewer,original=comparison;
-  if(mediaKind==='video'){stopVideo();await source?.settled();if(source!==viewer||original!==comparison)return;}
+  if(mediaKind==='video'){stopVideo();await source?.settled();if(source!==viewer||original!==comparison||playing)return;}
   if(!comparison||!viewer)return;
   const cells=viewer.snapshotCells();
   if(cells.length<2){error(t('当前页只有一张图，无需导出 GIF'));return;}
@@ -2172,6 +2224,7 @@ function decoderControl() {
 }
 
 function autoDecoderLabel() {
+  if(viewer?.nativeVideoPlaying)return t('连续播放 · 浏览器解码');
   const lanes=view==='compare' && mediaKind==='video' ? viewer?.videoInfo().filter(item=>item?.count)||[] : [];
   const hardware=lanes.filter(item=>item?.decoder==='NVDEC').length;
   if(hardware)return t`自动 · NVDEC 硬解 ${hardware}/${lanes.length}`;

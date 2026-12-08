@@ -6,7 +6,7 @@ recursive-include frontend/src *
 recursive-include frontend/public *
 recursive-include frontend/dist *
 recursive-include webcompare/static *
-include README.md README.en.md
+include README.md README.en.md CHANGELOG.md
 include scripts/build_raw_native.py scripts/make_demo.py
 recursive-include examples *.webp
 include examples/screenshots/video.png

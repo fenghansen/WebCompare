@@ -65,6 +65,7 @@ export class VideoFrames {
   decoderName='WebCodecs';
   localFallback=false;
   get canUseLocalDecoder() { return this.localReader!==null; }
+  playbackSource() { return this.source; }
   private sink:VideoSampleSink|null=null;
   private iterator:AsyncGenerator<VideoSample,void,unknown>|null=null;
   private last=-1;
