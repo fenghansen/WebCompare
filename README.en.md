@@ -16,6 +16,8 @@ I vibe-coded WebCompare for my own low-level vision research. The idea was to bu
 
 The workbench starts in Chinese. Open **设置 → 语言** and choose **English**. On desktop, open **Settings → Software updates** to check for a new release.
 
+Click **Take a tour** in the top bar. Use the highlighted controls to select files and open the comparison. Choose **Next** to continue or press Esc to exit. You can also start the tour from an image or video comparison.
+
 Start WebCompare and open `examples/calibration` in the file picker. Switch to thumbnails, select the six images in filename order, and open a **2 × 3** comparison.
 
 ![The Personal file picker with all six demo images selected.](examples/screenshots/picker.webp)

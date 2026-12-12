@@ -58,8 +58,8 @@ a{color:var(--accent)}
 .layout-fields input{width:84px}
 .layout-dialog form>button{margin-top:8px}
 .view-pick .selection-actions:not(:empty){display:flex}
-.view-pick .topbar{overflow-x:auto;overflow-y:hidden}
-.view-pick .topbar>*{flex-shrink:0}
+.topbar{overflow-x:auto;overflow-y:hidden}
+.topbar>*{flex-shrink:0}
 .topbar .selection-actions .primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
 .workspace{flex:1;min-height:0;display:flex}
 .app.view-pick .main{display:none}
@@ -176,8 +176,8 @@ a{color:var(--accent)}
 }
 .tool-row{display:flex;align-items:center;justify-content:safe center;gap:3px;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;padding-bottom:2px;min-height:32px}
 .toolbar .tool-row{flex-wrap:wrap;row-gap:5px;overflow:visible}
-.tool-set{display:flex;align-items:center;gap:3px;flex-wrap:wrap;max-width:100%}
-.tool-set+.tool-set{border-left:1px solid var(--border);padding-left:8px;margin-left:4px}
+.tool-set{display:flex;align-items:center;gap:2px;flex-wrap:wrap;max-width:100%}
+.tool-set+.tool-set{border-left:1px solid var(--border);padding-left:5px;margin-left:2px}
 .tool-row button{font-size:13px;padding:5px 9px;flex-shrink:0}
 .tool-row .tool-sequence{font:bold 16px ui-monospace,monospace;letter-spacing:-2px}
 .tool-row .tool-icon,.icon-check{width:32px;height:30px;padding:4px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--text-muted)}
@@ -189,9 +189,9 @@ a{color:var(--accent)}
 .icon-check{position:relative;cursor:pointer}
 .icon-check input{position:absolute;opacity:0;width:1px;height:1px}
 .icon-check:has(input:focus-visible){outline:2px solid var(--accent);outline-offset:2px}
-.guide-link,.download-link{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;text-decoration:none;font-size:13px;padding:6px 9px;border-radius:6px}
-.guide-link:hover,.download-link:hover{background:var(--selected)}
-.guide-link:focus-visible,.download-link:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.download-link{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;text-decoration:none;font-size:13px;padding:6px 9px;border-radius:6px}
+.download-link:hover{background:var(--selected)}
+.download-link:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 @media(pointer:coarse){.tool-row .tool-icon,.icon-check{width:40px;height:40px}}
 .tool-label{font-size:12px;color:var(--text-muted);letter-spacing:.5px;margin-right:4px;flex-shrink:0}
 .tool-row>.muted{flex-shrink:0;white-space:nowrap}

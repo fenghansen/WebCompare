@@ -1,5 +1,10 @@
 # 更新记录 / Changelog
 
+## 未发布 / Unreleased
+
+- 工作台新增「操作引导」。跟着高亮区域选图、调节单格、取色和对齐视频帧，随时可以退出。
+- **Take a tour** highlights the controls for picking files, adjusting one tile, sampling colors, and aligning video frames. Press Esc to exit at any time.
+
 ## 0.1.3
 
 ### 更新内容

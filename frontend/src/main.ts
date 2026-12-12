@@ -1,5 +1,6 @@
 import { applyLanguage, currentLanguage, languageKey, preferredLanguage, rawMessage, serverMessage, t } from './i18n.js';
 import './style.css';
+import { startTour } from './tour';
 import { api, resetMediaErrors, setMediaErrorHandler, type Area, type BrowseResult, type Comparison, type DraftGroup, type Entry, type ExportRecord, type LinkShareRecord, type PageView, type PageViews, type Providers, type Quota, type RawSettings, type Role, type Root, type SelectionMode, type Session, type ShareRecord, type Source, type SSHConnection, type TemplateConfig, type ViewState, type Visibility } from './api';
 import { layoutOptions, layoutShape, validLayout, makeViewState, normalizeViewState, hasPanelTone, clearPanelTone, tonePatch, nextGroup, viewForShare, slotAssets, removeSlot, pageCount, pageInfo, orderedGroupIndices, groupLayout, cellsOf, smartLayout, sourceLanes, humanTtl, isRawPath, normalizeRawSettings, rawSettingsKey, imageDisplayQuality } from './state.js';
 import { configureLocalDecoder, checkVideo, disconnectRemoteVideos, rememberVideo, forgetVideos, videoExtensions, videoPoster } from './video';
@@ -167,9 +168,6 @@ function btn(text:string,fn:(ev?:MouseEvent)=>void,cls='',title='') {
 }
 function iconButton(label:string,name:Parameters<typeof icon>[0],fn:(ev?:MouseEvent)=>void,cls='',title='') {
   const b=btn('',fn,'tool-icon '+cls,title?label+' · '+title:label);b.setAttribute('aria-label',label);b.append(icon(name));return b;
-}
-function guideLink():HTMLAnchorElement {
-  const link=el('a',t('运行导览'),'guide-link');link.href='/flow/';link.target='_blank';link.rel='noopener noreferrer';return link;
 }
 function downloadLink(label=t('下载')):HTMLAnchorElement {
   const link=el('a',label,'download-link');link.href='/downloads/';link.target='_blank';link.rel='noopener noreferrer';link.title=t('桌面版下载（在新标签页打开）');return link;
@@ -557,6 +555,8 @@ function shell(preserveViewer=false) {
   const mediaSwitch=segmented(t('媒体模式'),[['image',t('图像模式')],['video',t('视频模式')]],mediaKind,value=>void switchMedia(value as 'image'|'video'));mediaSwitch.classList.add('media-toggle');top.append(mediaSwitch);
   if(mediaKind==='video')top.append(decoderControl());
   if(shareId)mediaSwitch.querySelectorAll('input').forEach(input=>input.disabled=true);
+  const tour=btn(t('操作引导'),()=>startTour(app,()=>({view,video:mediaKind==='video',server:serverMode()})),'tour-launch');
+  tour.setAttribute('aria-label',t('操作引导'));top.append(tour);
   if(canBrowse()||canEditShare()) {
     const toggle=btn('',()=>{if(shareId)void returnToSelection();else setView(view==='pick'?'compare':'pick');},'view-toggle');
     const paint=()=>{toggle.textContent=view==='pick'?t('返回对比 →'):t('‹ 返回选图');toggle.style.display=view==='pick'&&!comparison?'none':'';};
@@ -573,7 +573,7 @@ function shell(preserveViewer=false) {
   const settingsButton=btn(t('设置'),()=>void settings());
   if(providers?.native_desktop)settingsButton.dataset.updateSettings='';
   top.append(settingsButton);
-  top.append(themeControl(),btn(t('全屏'),()=>void fullscreen(),'fullscreen-toggle',t('全屏查看（Shift+F）')),guideLink());
+  top.append(themeControl(),btn(t('全屏'),()=>void fullscreen(),'fullscreen-toggle',t('全屏查看（Shift+F）')));
   if(serverMode())top.append(downloadLink());
   // 默认个人会话无需退出。旧 viewer Cookie 仍保留只读权限，并提供切回个人工作台的入口，
   // 避免升级后因既不能选图又无法退出而卡住；旧后端及开启登录的实例保留原退出流程。
@@ -916,6 +916,7 @@ function syncRanges() {
 }
 function rangeControl(key:RangeKey,label:string,min:number,max:number,step:number) {
   const group=el('div',undefined,'control'),wrap=el('div',undefined,'range-wrap');
+  group.dataset.tone=key;
   const range=el('input'),edit=el('input',undefined,'range-edit');
   range.type='range';range.dataset.stateKey=key;range.setAttribute('aria-label',label);
   edit.type='number';edit.setAttribute('aria-label',label+t('数值'));
@@ -2160,6 +2161,7 @@ function buildToolbar() {
   fullscreenActions.append(btn(t('设置'),()=>void settings()),btn(t('退出全屏'),()=>void fullscreen(),'immersive-exit',t('退出全屏（Esc）')));
   secondary.id='view-settings';
   const modes=el('div',undefined,'tool-set'),overlays=el('div',undefined,'tool-set'),transforms=el('div',undefined,'tool-set'),exports=el('div',undefined,'tool-set');
+  modes.classList.add('compare-modes');exports.classList.add('compare-exports');
   primary.setAttribute('aria-label',t('对比与变换'));secondary.append(el('span',t('查看'),'tool-label'));
   for(const [mode,label,title] of [['split',t('并排'),t('每格一张原图，互不影响')],['wipe',t('分割'),t('每格左半当前图、右半下一张图，分割线比例可调')],['diff',t('差分'),mediaKind==='video'||currentPageHasRaw()?t('基准格原图，其余格显示与基准的显示 RGB 绝对差，增益可调'):t('基准格原图，其余格显示与基准的原始 RGB 绝对差，增益可调')]] as const)
     {const b=btn(label,()=>update({mode}),'mode-button'+(state.mode===mode?' tool-active':''),title);b.prepend(icon(mode));b.setAttribute('aria-pressed',String(state.mode===mode));modes.append(b);}
