@@ -94,3 +94,93 @@ test('all lanes prebuffer one second and restart a short stall from the last com
   await assert.rejects(resumed,{name:'AbortError'});
   assert.ok(videos.every(video=>video.paused&&video.callbacks.size===0));
 });
+
+// Step animation frames independently of media callbacks, as a compositor does.
+function compositor(t) {
+  const queue=new Map();
+  let id=0;
+  globalThis.requestAnimationFrame=fn=>{queue.set(++id,fn);return id;};
+  globalThis.cancelAnimationFrame=key=>queue.delete(key);
+  t.after(()=>{delete globalThis.requestAnimationFrame;delete globalThis.cancelAnimationFrame;});
+  return {queue,async paint(){
+    const callbacks=[...queue.values()];queue.clear();
+    callbacks.forEach(fn=>fn(performance.now()));
+    await turn();
+  }};
+}
+
+test('six lanes wait for their offset seek frames and start in the same paint',async t=>{
+  const {paint,queue}=compositor(t);
+  const six=[0,2,-1,1,0,3].map((offset,slot)=>({...lanes[0],slot,offset}));
+  const playback=new VideoPlayback(six),controller=new AbortController(),shown=[];
+  t.after(()=>{controller.abort();playback.close();});
+  const running=playback.play(4,6,controller.signal,i=>shown.push(i));
+  // Five lanes present before the last one finishes seeking. An obsolete
+  // callback from the last lane must not count towards readiness.
+  const players=playback.players;
+  players.forEach(({video,offset},i)=>video.present((i===5?3:4)+offset));
+  await turn();
+  await paint();
+  assert.ok(players.every(p=>p.video.paused));
+  players[5].video.present(7);
+  assert.ok(players.every(p=>p.video.paused));
+  await paint();
+  assert.ok(players.every(p=>p.video.paused));
+  await paint();
+  assert.equal(queue.size,0);
+  assert.ok(players.every(p=>!p.video.paused));
+  assert.deepEqual(shown,[]);
+  players.forEach(({video,offset},i)=>video.present(5+offset,100+(i===5?24:0)));
+  assert.deepEqual(shown,[],'the 20 ms playback limit still applies');
+  players.forEach(({video,offset})=>video.present(6+offset,200));
+  assert.equal(await running,true);
+  assert.deepEqual(shown,[6]);
+  assert.ok(players.every(p=>p.video.paused&&!p.video.callbacks.size));
+});
+
+test('cancelling a pending first paint leaves no callbacks or delayed play',async t=>{
+  const {paint,queue}=compositor(t);
+  const playback=new VideoPlayback(lanes),controller=new AbortController();
+  t.after(()=>playback.close());
+  const running=playback.play(0,5,controller.signal,()=>assert.fail('cancelled playback'));
+  await turn();
+  assert.equal(queue.size,1);
+  controller.abort();
+  await assert.rejects(running,{name:'AbortError'});
+  assert.equal(queue.size,0);
+  await paint();
+  assert.ok(playback.players.every(p=>p.video.paused&&!p.video.callbacks.size));
+});
+
+test('missing paused callbacks do not block playback or leave stale trackers',async t=>{
+  const {queue}=compositor(t);
+  const playback=new VideoPlayback(lanes),controller=new AbortController(),shown=[];
+  t.after(()=>{controller.abort();playback.close();});
+  const running=playback.play(0,1,controller.signal,i=>shown.push(i));
+  await turn();
+  assert.ok(playback.players.every(p=>p.video.paused));
+  await new Promise(resolve=>setTimeout(resolve,130));
+  assert.equal(queue.size,0);
+  for(const {video,offset} of playback.players){
+    assert.equal(video.paused,false);
+    assert.equal(video.callbacks.size,1);
+    video.present(1+offset);
+  }
+  assert.equal(await running,true);
+  assert.deepEqual(shown,[1]);
+});
+
+test('single video starts immediately and a failed lane cancels group preparation',async t=>{
+  const {queue}=compositor(t);
+  const controller=new AbortController(),single=new VideoPlayback(lanes.slice(0,1)), group=new VideoPlayback(lanes);
+  t.after(()=>{controller.abort();single.close();group.close();});
+  const running=single.play(0,1,controller.signal,()=>{});
+  await turn();
+  assert.equal(single.players[0].video.paused,false);
+  single.players[0].video.present(1);
+  assert.equal(await running,true);
+  group.players[1].video.error={code:3};
+  await assert.rejects(group.play(0,1,controller.signal,()=>{}),/unavailable/);
+  assert.equal(queue.size,0);
+  assert.ok(group.players.every(p=>p.video.paused&&!p.video.callbacks.size));
+});

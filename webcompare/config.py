@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .db import Database
+from .host_memory import has_large_image_address_space, memory_capacity_bytes
 
 PERSONAL_DATA_DIR = "~/.local/share/webcompare"
 DEFAULT_DATA_ROOT = "~/WebCmpData"
@@ -33,6 +34,10 @@ MODES = ("personal", "server")
 MOUNT_ACCESS = ("ro", "rw")
 SANDBOX_MODES = ("auto", "namespace", "none")
 CONTENT_DIRS = ("public", "private", "member", "guest")
+DEFAULT_SERVER_MAX_PIXELS = 24_000_000
+CAMPUS_LARGE_IMAGE_PIXELS = 64_000_000
+# One large media worker plus four isolated upload validations can coexist.
+CAMPUS_LARGE_IMAGE_MIN_MEMORY = 8 * 1024**3
 
 
 def _default_frontend_dir() -> Path:
@@ -195,7 +200,7 @@ class Settings:
     client_transport: str = "auto"
     base_url: str = ""
     cache_bytes: int = 2 * 1024**3
-    max_pixels: int = 24_000_000
+    max_pixels: int | None = None
     preview_effort: int = 0
     png_compression: int = 6
     raw_high_format: str = "jpeg"
@@ -214,6 +219,15 @@ class Settings:
     content_group_access: bool = False
     sandbox: str = "auto"
     frontend_dir: Path = field(default_factory=_default_frontend_dir)
+
+    def __post_init__(self) -> None:
+        if self.max_pixels is not None:
+            return
+        self.max_pixels = DEFAULT_SERVER_MAX_PIXELS
+        if self.mode == "server" and self.profile == "intranet":
+            capacity = memory_capacity_bytes()
+            if capacity is not None and capacity >= CAMPUS_LARGE_IMAGE_MIN_MEMORY and has_large_image_address_space():
+                self.max_pixels = CAMPUS_LARGE_IMAGE_PIXELS
 
     @classmethod
     def from_env(cls) -> "Settings":

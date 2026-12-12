@@ -83,6 +83,51 @@ export class VideoPlayback {
     });
   }
 
+  private async prepareGroup(start:number,end:number,signal:AbortSignal) {
+    const ready=()=>Promise.all(this.players.map(player=>this.prepare(player,start,end,signal)));
+    if(this.players.length<2 || typeof window.requestAnimationFrame!=='function') {
+      await ready();
+      return;
+    }
+    // seeked/canplay may fire before the compositor has received a lane's first frame.
+    // Watch the seek itself, so a fast lane needn't produce another frame while paused.
+    const pending=new Map<HTMLVideoElement,number>();
+    try {
+      for(const {video,timestamps,offset} of this.players) {
+        const pts=timestamps[start+offset];
+        const presented:VideoFrameRequestCallback=(_,frame)=>{
+          if(signal.aborted||!pending.has(video))return;
+          if(Math.abs(frame.mediaTime-pts)<=.002)pending.delete(video);
+          else pending.set(video,video.requestVideoFrameCallback(presented));
+        };
+        pending.set(video,video.requestVideoFrameCallback(presented));
+      }
+      await ready();
+      if(signal.aborted)return;
+      // Start all clocks in one render turn. Some browsers omit paused frame
+      // callbacks. Bound this extra wait and keep the normal playback sync checks.
+      await new Promise<void>(resolve=>{
+        let animation=0;
+        const finish=()=>{
+          window.cancelAnimationFrame(animation);
+          clearTimeout(timer);
+          signal.removeEventListener('abort',finish);
+          resolve();
+        };
+        const tick=()=>{
+          // Let the last seek paint before advancing any video clock.
+          animation=window.requestAnimationFrame(pending.size?tick:finish);
+        };
+        const timer=window.setTimeout(finish,100);
+        signal.addEventListener('abort',finish,{once:true});
+        animation=window.requestAnimationFrame(tick);
+      });
+    } finally {
+      for(const [video,id] of pending)video.cancelVideoFrameCallback(id);
+      pending.clear();
+    }
+  }
+
   async play(start:number,end:number,signal:AbortSignal,show:(index:number)=>void) {
     if(this.closed||signal.aborted)throw cancelled();
     this.attempt?.abort();
@@ -90,7 +135,7 @@ export class VideoPlayback {
     const abort=()=>attempt.abort();
     signal.addEventListener('abort',abort,{once:true});
     try {
-      await Promise.all(this.players.map(player=>this.prepare(player,start,end,attempt.signal)));
+      await this.prepareGroup(start,end,attempt.signal);
       if(attempt.signal.aborted)throw cancelled();
       return await this.run(start,end,attempt.signal,show);
     } finally {

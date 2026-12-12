@@ -38,6 +38,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
+from starlette.requests import ClientDisconnect
 
 from . import __version__
 from .auth import PERSONAL_SESSION_PREFIX, LocalProvider, create_guest_user, mark_guest_exited, personal_user, public_user, token_hash, touch_guest_activity
@@ -290,7 +291,7 @@ def create_app(settings: Settings | None = None, *, native_desktop: bool = False
         from . import lifecycle
         from .quota import Quota
         from .storage import Storage
-        from .upload import import_sharepack, upload_image
+        from .upload import import_sharepack, single_upload_limit, upload_image
 
         settings.validate_server_identity(db)
         if settings.sandbox == "namespace":
@@ -430,6 +431,8 @@ def create_app(settings: Settings | None = None, *, native_desktop: bool = False
     def session_payload(user: dict, csrf: str, request: Request | None = None) -> dict:
         """登录/会话/访客创建共用载荷；前端按 login_required 决定登录与退出入口。"""
         payload = {"user": user, "csrf": csrf, "profile": settings.profile, "limits": {"max_pixels": max_pixels, "max_sources": settings.max_sources, "max_files_per_source": settings.max_files_per_source}, "mode": settings.mode, "login_required": settings.login_required, "local_images": local_image_transport(request, settings)}
+        if server:
+            payload["limits"]["max_upload_bytes"] = single_upload_limit(settings.profile)
         if local_nvdec(request, user):
             payload["local_nvdec"] = True
         if server and user["role"] == "guest":
@@ -626,6 +629,8 @@ def create_app(settings: Settings | None = None, *, native_desktop: bool = False
         if native_desktop:
             result["native_desktop"] = True
         if server:
+            # Public shares can use the client-side video policy without a session.
+            result["profile"] = settings.profile
             result["guest_max_workspaces"] = settings.guest_max_workspaces
         return result
 
@@ -890,10 +895,21 @@ def create_app(settings: Settings | None = None, *, native_desktop: bool = False
                 fail(429, "UPLOAD_BUSY", "上传排队超时，请稍后重试")
             try:
                 active_uploads += 1
-                result = await upload_image(request.stream(), settings=settings, storage=storage, quota=quota, user=session["user"], target_dir=dir, filename=name, media_kind=media_kind)
+                length = request.headers.get("content-length")
+                content_length = None
+                if settings.profile == "intranet" and length is not None:
+                    try:
+                        content_length = int(length)
+                    except ValueError:
+                        fail(400, "INVALID_UPLOAD_LENGTH", "上传长度无效")
+                    if content_length < 0:
+                        fail(400, "INVALID_UPLOAD_LENGTH", "上传长度无效")
+                result = await upload_image(request.stream(), settings=settings, storage=storage, quota=quota, user=session["user"], target_dir=dir, filename=name, media_kind=media_kind, content_length=content_length)
                 if media_kind == "image":
                     app.state.media.queue_thumbnail((session["user"]["id"], result["path"]))
                 return result
+            except ClientDisconnect:
+                fail(499, "UPLOAD_CANCELLED", "上传已取消")
             finally:
                 active_uploads -= 1
                 upload_semaphore.release()

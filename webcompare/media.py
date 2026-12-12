@@ -35,7 +35,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .host_memory import MEMORY_RESERVE_BYTES, available_memory_bytes
+from .config import DEFAULT_SERVER_MAX_PIXELS
+from .host_memory import LARGE_IMAGE_ADDRESS_SPACE_BYTES, MEMORY_RESERVE_BYTES, available_memory_bytes
 from .image_formats import IMAGE_FORMATS, is_animated_webp
 
 try:  # pragma: no cover - 仅非 POSIX 平台走这里
@@ -122,16 +123,16 @@ def _worker_error(exc: BaseException) -> _WorkerError:
     return _WorkerError(str(exc) or "image decode failed", "DECODE_ERROR", 422)
 
 
-def _worker_apply_limits(*, memory_limit: bool = True) -> None:
-    """为解码进程设置句柄上限；隔离解码另保留 768 MiB 地址空间上限。
+def _worker_apply_limits(*, memory_limit: bool = True, max_pixels: int | None = None) -> None:
+    """为解码进程设置句柄上限，隔离解码另外限制地址空间。
 
     调用时机：[_worker_main] 在 import pyvips 之前调用——rlimits 必须先于
     解码库初始化生效，否则已经映射的地址空间不受约束。
 
     关键步骤：
     1. RLIMIT_NOFILE=256：libvips 同时打开的源图、临时文件与缓存文件的宽松上限；
-    2. RLIMIT_AS=768 MiB：按本机实测峰值（见文件顶部注释）留一倍以上余量，
-       只兜住失控的放大解码，正常 24 MP 解码/差分渲染不受影响；
+    2. RLIMIT_AS 默认 768 MiB。支持大图的服务器用 2560 MiB，覆盖满分辨率 RAW
+       回退转换的工作集，同时保留隔离进程的硬上限；
     3. 不设 RLIMIT_CPU：合法的大图渲染本来就要跑较长时间，硬性 CPU 上限会误杀；
        单请求的兜底是 HTTP 侧 30 秒 worker 超时（见 [MediaService._submit]）；
     4. 平台不支持或设置失败时打 warning 继续，不让 worker 因设限失败而不可用。
@@ -142,7 +143,10 @@ def _worker_apply_limits(*, memory_limit: bool = True) -> None:
         return
     limits = [("RLIMIT_NOFILE", resource.RLIMIT_NOFILE, _WORKER_RLIMIT_NOFILE)]
     if memory_limit:
-        limits.append(("RLIMIT_AS", resource.RLIMIT_AS, _WORKER_RLIMIT_AS_BYTES))
+        # Capped large RAWs also need room for the NumPy fallback and mmap input.
+        large_images = max_pixels is not None and max_pixels > DEFAULT_SERVER_MAX_PIXELS
+        address_space = LARGE_IMAGE_ADDRESS_SPACE_BYTES if large_images else _WORKER_RLIMIT_AS_BYTES
+        limits.append(("RLIMIT_AS", resource.RLIMIT_AS, address_space))
     for name, which, value in limits:
         try:
             resource.setrlimit(which, (value, value))
@@ -186,7 +190,7 @@ def _worker_main(requests: Any, results: Any, max_pixels: int | None, vips_tmp_d
     if sandbox_mode is not None:
         from .media_sandbox import run_media
 
-        _worker_apply_limits()
+        _worker_apply_limits(max_pixels=max_pixels)
         while True:
             request = requests.get()
             if request is None:
@@ -213,7 +217,7 @@ def _worker_main(requests: Any, results: Any, max_pixels: int | None, vips_tmp_d
         os.environ["TEMP"] = vips_tmp_dir
         os.environ["TMP"] = vips_tmp_dir
         os.makedirs(vips_tmp_dir, exist_ok=True)
-        _worker_apply_limits(memory_limit=not personal)
+        _worker_apply_limits(memory_limit=not personal, max_pixels=max_pixels)
         import pyvips  # type: ignore[import-not-found]
 
         pyvips.concurrency_set(1)
@@ -553,7 +557,7 @@ def _worker_render(pyvips: Any, payload: dict[str, Any], max_pixels: int | None)
 class MediaService:
     """HTTP 媒体门面；sandbox=None 保留 personal 行为，其他合法模式均强制命名空间。"""
 
-    def __init__(self, cache_dir: Path, cache_bytes: int = 2 * 1024**3, max_pixels: int | None = 24_000_000, *, disk_min_free_bytes: int = 0, sandbox: str | None = None, max_pending: int = 16, preview_effort: int = 0, png_compression: int = 6, raw_high_format: str = "jpeg", allow_source_passthrough: bool = False):
+    def __init__(self, cache_dir: Path, cache_bytes: int = 2 * 1024**3, max_pixels: int | None = DEFAULT_SERVER_MAX_PIXELS, *, disk_min_free_bytes: int = 0, sandbox: str | None = None, max_pending: int = 16, preview_effort: int = 0, png_compression: int = 6, raw_high_format: str = "jpeg", allow_source_passthrough: bool = False):
         if not 0 <= preview_effort <= 6 or not 0 <= png_compression <= 9 or raw_high_format not in {"jpeg", "webp"}:
             raise ValueError("invalid media encoder settings")
         self.preview_effort, self.png_compression, self.raw_high_format = int(preview_effort), int(png_compression), raw_high_format
@@ -1284,9 +1288,9 @@ class MediaService:
             "diff_stat": diff_stat,
             "diff_revision": str(diff_revision) if diff_revision is not None else None,
         }
-        if self.max_pixels is None:
-            # A capped service must never reuse a render produced without its source pixel limit.
-            payload["pixel_limit"] = None
+        if self.max_pixels != DEFAULT_SERVER_MAX_PIXELS:
+            # A lower limit must not reuse a render validated under a higher limit.
+            payload["pixel_limit"] = self.max_pixels
         if quality == "preview":
             payload["preview_effort"] = self.preview_effort
         if encoding == "png":

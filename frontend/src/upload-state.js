@@ -7,10 +7,10 @@ export function clipboardImageExtension(type) {
   return type==='image/jpeg'?'jpg':'png';
 }
 
-export async function checkImageUploadHeader(file) {
+export async function checkImageUploadHeader(file,maxBytes=256*1024**2) {
   const extension=file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
   if(!imageUploadExtensions.split(',').includes(extension))throw new Error(t('只接受 PNG、JPEG 或静态 WebP 图片'));
-  if(file.size>256*1024**2)throw new Error(t('单张图片不能超过 256 MiB'));
+  if(file.size>maxBytes)throw new Error(t('单张图片不能超过 256 MiB'));
   const head=new Uint8Array(await file.slice(0,32).arrayBuffer());
   if(extension==='.webp'){
     const tag=offset=>String.fromCharCode(...head.subarray(offset,offset+4));

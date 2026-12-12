@@ -97,25 +97,43 @@ class Quota:
         reservation_id = secrets.token_urlsafe(16)
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            limit = self._limit(conn, owner_id)
-            used = self._owner_usage(conn, owner_id)
-            if limit is not None and used + nbytes > limit:
-                raise FileError(f"超出个人配额：已用 {used} 字节，本次 {nbytes} 字节将超过上限 {limit} 字节", "QUOTA_EXCEEDED", 413)
-            budget = self._site_budget(conn)
-            total = self._site_usage(conn)
-            if total + nbytes > budget:
-                raise FileError(f"站内空间预算不足：已用 {total} 字节，预算 {budget} 字节", "SITE_BUDGET_EXCEEDED", 507)
+            self._check_additional_usage(conn, owner_id, nbytes)
             conn.execute("INSERT INTO quota_reservations(id,owner_id,bytes,created_at) VALUES(?,?,?,?)", (reservation_id, owner_id, nbytes, int(time.time())))
         return reservation_id
 
-    def commit(self, reservation_id: str, virtual_path: str, area: str, owner_id: str, nbytes: int) -> None:
+    def extend_upload(self, reservation_id: str, nbytes: int) -> None:
+        """Reserve a chunk before staging it, or renew a running upload with zero bytes."""
+        if nbytes < 0:
+            raise ValueError("upload reservation growth must be non-negative")
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT owner_id FROM quota_reservations WHERE id=?", (reservation_id,)).fetchone()
+            if row is None:
+                raise FileError("预留不存在或已被回收，请重新上传", "RESERVATION_NOT_FOUND", 404)
+            if nbytes > 0:
+                self._check_additional_usage(conn, row["owner_id"], nbytes)
+            conn.execute("UPDATE quota_reservations SET bytes=bytes+?,created_at=? WHERE id=?",
+                         (nbytes, int(time.time()), reservation_id))
+
+    def _check_additional_usage(self, conn, owner_id: str, nbytes: int) -> None:
+        limit = self._limit(conn, owner_id)
+        used = self._owner_usage(conn, owner_id)
+        if limit is not None and used + nbytes > limit:
+            raise FileError(f"超出个人配额：已用 {used} 字节，本次 {nbytes} 字节将超过上限 {limit} 字节", "QUOTA_EXCEEDED", 413)
+        budget = self._site_budget(conn)
+        total = self._site_usage(conn)
+        if total + nbytes > budget:
+            raise FileError(f"站内空间预算不足：已用 {total} 字节，预算 {budget} 字节", "SITE_BUDGET_EXCEEDED", 507)
+
+    def commit(self, reservation_id: str, virtual_path: str, area: str, owner_id: str, nbytes: int,
+               *, already_written: bool = False) -> None:
         """功能说明：把预留结清为已登记文件：同一事务里复查额度并写存储登记。
 
         调用时机：上传用 os.replace 原子提交文件之后调用；此时文件已落盘，
         登记失败（撞名/超限）由调用方负责删除文件。
 
         关键步骤：
-        1. 校验虚拟路径与登记区域一致、字节数非负，并做磁盘底线检查；
+        1. 校验虚拟路径与登记区域一致、字节数非负；调用方已复查目标磁盘时不重复计入文件大小；
         2. 开 BEGIN IMMEDIATE 事务取预留行：缺失 404、归属不符 403；
         3. 以“该账号总用量减去本预留”为基数加上实际字节复查账号配额，站内预算
            同类复查（实际字节与预留在额不等时按实际值重算，不让差额漏记账）；
@@ -128,7 +146,8 @@ class Quota:
         self._check_area(virtual_path, area)
         if nbytes < 0:
             raise FileError("登记字节数不能为负", "INVALID_BYTES", 422)
-        self.check_disk_floor(nbytes)
+        if not already_written:
+            self.check_disk_floor(nbytes)
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT owner_id,bytes FROM quota_reservations WHERE id=?", (reservation_id,)).fetchone()
@@ -295,20 +314,20 @@ class Quota:
             conn.execute("INSERT OR REPLACE INTO site_settings(key,value) VALUES(?,?)", (BUDGET_KEY, str(budget)))
         return budget
 
-    def check_disk_floor(self, incoming: int) -> None:
+    def check_disk_floor(self, incoming: int, *, directory: Path | None = None) -> None:
         """功能说明：实时磁盘底线检查：写入 incoming 字节后剩余空间不得低于底线。
 
         调用时机：[Quota.reserve] 与 [Quota.commit] 在事务之前调用，是写入的第一道闸门。
 
         关键步骤：
-        1. incoming 非正数直接放行（不新增占用）；
-        2. 取 data_root 所在分区空闲空间，减去 incoming 后与 disk_min_free_bytes 比较。
+        1. 未指定目录且不新增占用时直接放行；
+        2. 取指定目录或 data_root 所在分区空闲空间，减去 incoming 后与 disk_min_free_bytes 比较。
 
         输出/副作用：低于底线抛 FileError(507)；只读检查。
         """
-        if incoming <= 0:
+        if incoming <= 0 and directory is None:
             return
-        free = self._disk_free()
+        free = self._disk_free() if directory is None else shutil.disk_usage(directory).free
         if free - incoming < self.settings.disk_min_free_bytes:
             raise FileError(f"磁盘剩余空间不足：可用 {free} 字节，写入 {incoming} 字节将低于底线 {self.settings.disk_min_free_bytes} 字节", "DISK_FLOOR", 507)
 

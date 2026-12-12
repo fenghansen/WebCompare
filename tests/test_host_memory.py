@@ -69,11 +69,13 @@ def test_personal_memory_skips_unverified_hosts(monkeypatch, tmp_path, transport
         assert response.json() == {"available_bytes": None}
 
 
-def test_server_does_not_register_personal_memory(tmp_path):
-    settings = Settings(mode="server", data_dir=tmp_path / "state", data_root=tmp_path / "content",
+@pytest.mark.parametrize("profile", ["intranet", "cloud"])
+def test_server_has_public_profile_without_personal_memory(tmp_path, profile):
+    settings = Settings(mode="server", profile=profile, data_dir=tmp_path / "state", data_root=tmp_path / "content",
                         base_url="https://cmp.example",
                         sandbox="none", disk_min_free_bytes=0, thumbnail_prewarm=False)
     settings.prepare()
     create_user(Database(settings.data_dir / "webcompare.sqlite3"), "admin", "test-password", role="admin")
     with TestClient(app.create_app(settings), base_url=settings.base_url) as client:
+        assert client.get("/api/auth/providers").json()["profile"] == profile
         assert client.get("/api/personal/memory").status_code == 404

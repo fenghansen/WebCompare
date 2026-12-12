@@ -1,12 +1,17 @@
-export type RailDragItem={key:string;kind:'asset'|'group';index:number;element:HTMLElement;sortable:boolean};
-export type RailPlacement='before'|'after';
+export type RailDragItem<Kind extends string='asset'|'group'>={key:string;kind:Kind;index:number;element:HTMLElement;sortable:boolean};
+export type RailPlacement='before'|'after'|'swap';
 type Point={x:number;y:number};
-type RailDragOptions={activate:(item:RailDragItem)=>void;drop:(source:RailDragItem,target:RailDragItem,placement:RailPlacement,scope:string)=>void;finish:()=>void};
-type Active={item:RailDragItem;viewport:HTMLElement;pointer:number;start:Point;point:Point;offset:Point;scope:string;dragging:boolean;ghost:HTMLElement|null;line:HTMLElement|null;target:RailDragItem|null;placement:RailPlacement};
+type RailDragOptions<Kind extends string>={activate:(item:RailDragItem<Kind>)=>void;drop:(source:RailDragItem<Kind>,target:RailDragItem<Kind>,placement:RailPlacement,scope:string)=>void;finish:()=>void;handle?:string;list?:string};
+type Active<Kind extends string>={item:RailDragItem<Kind>;viewport:HTMLElement;list:HTMLElement|null;pointer:number;start:Point;point:Point;offset:Point;scope:string;dragging:boolean;ghost:HTMLElement|null;line:HTMLElement|null;target:RailDragItem<Kind>|null;placement:RailPlacement};
 
 /** 插入线描述的是目标卡片前/后边界；只在释放后把它转为实际数组顺序。 */
 export function moveRailItem<T>(items:readonly T[],from:number,target:number,placement:RailPlacement) {
   if(from<0||target<0||from>=items.length||target>=items.length)return {items:[...items],index:from,changed:false};
+  if(placement==='swap' && from!==target) {
+    const next=[...items];
+    [next[from],next[target]]=[next[target],next[from]];
+    return {items:next,index:target,changed:true};
+  }
   const boundary=target+(placement==='after'?1:0),index=boundary-(from<boundary?1:0);
   if(index===from)return {items:[...items],index,changed:false};
   const next=[...items],[item]=next.splice(from,1);next.splice(index,0,item);
@@ -14,15 +19,15 @@ export function moveRailItem<T>(items:readonly T[],from:number,target:number,pla
 }
 
 /** capture 绑定稳定的左栏容器，异步缩略图刷新不能替换正在捕获 pointer 的节点。 */
-export class RailDragController {
-  private items:RailDragItem[]=[];
+export class RailDragController<Kind extends string='asset'|'group'> {
+  private items:RailDragItem<Kind>[]=[];
   private scope='';
   private identity='';
-  private active:Active|null=null;
+  private active:Active<Kind>|null=null;
   private frame=0;
   private selected:string|null=null;
   private readonly off: Array<()=>void>=[];
-  constructor(readonly root:HTMLElement,private options:RailDragOptions) {
+  constructor(readonly root:HTMLElement,private options:RailDragOptions<Kind>) {
     const listen=(target:EventTarget,type:string,listener:EventListener)=>{target.addEventListener(type,listener);this.off.push(()=>target.removeEventListener(type,listener));};
     listen(root,'pointerdown',event=>this.down(event as PointerEvent));
     listen(root,'pointermove',event=>this.move(event as PointerEvent));
@@ -38,7 +43,7 @@ export class RailDragController {
   get context(){return this.scope;}
   get selectedKey(){return this.selected;}
   select(key:string|null) {this.selected=key;this.paintSelection();}
-  sync(items:RailDragItem[],scope:string,identity:string) {
+  sync(items:RailDragItem<Kind>[],scope:string,identity:string) {
     this.items=items;this.scope=scope;
     if(this.identity!==identity){this.identity=identity;this.selected=null;}
     this.paintSelection();
@@ -55,12 +60,17 @@ export class RailDragController {
   }
   private down(event:PointerEvent) {
     if(event.button!==0||event.isPrimary===false||this.active)return;
-    const element=event.target instanceof Element?event.target.closest<HTMLElement>('[data-rail-key]'):null;
-    if(!element||!this.root.contains(element)||(event.target as Element).closest('input,button,select,textarea,[contenteditable=true]'))return;
+    if(!(event.target instanceof Element))return;
+    const element=event.target.closest<HTMLElement>('[data-rail-key]');
+    if(!element||!this.root.contains(element))return;
+    if(this.options.handle) {
+      const handle=event.target.closest(this.options.handle);
+      if(!handle||!element.contains(handle))return;
+    } else if(event.target.closest('input,button,select,textarea,[contenteditable=true]'))return;
     const item=this.items.find(item=>item.element===element);if(!item)return;
     const bounds=element.getBoundingClientRect();
     event.preventDefault();this.select(item.key);element.classList.add('rail-pressed');
-    this.active={item,viewport:element.closest<HTMLElement>('[data-rail-scroll]')||this.root,pointer:event.pointerId,start:{x:event.clientX,y:event.clientY},point:{x:event.clientX,y:event.clientY},offset:{x:event.clientX-bounds.left,y:event.clientY-bounds.top},scope:this.scope,dragging:false,ghost:null,line:null,target:null,placement:'before'};
+    this.active={item,viewport:element.closest<HTMLElement>('[data-rail-scroll]')||this.root,list:this.options.list?element.closest<HTMLElement>(this.options.list):null,pointer:event.pointerId,start:{x:event.clientX,y:event.clientY},point:{x:event.clientX,y:event.clientY},offset:{x:event.clientX-bounds.left,y:event.clientY-bounds.top},scope:this.scope,dragging:false,ghost:null,line:null,target:null,placement:'before'};
     this.root.setPointerCapture(event.pointerId);
   }
   private move(event:PointerEvent) {
@@ -69,25 +79,37 @@ export class RailDragController {
     if(!active.dragging&&active.item.sortable&&Math.hypot(event.clientX-active.start.x,event.clientY-active.start.y)>=6)this.begin(active);
     if(active.dragging)this.preview(active);
   }
-  private begin(active:Active) {
+  private begin(active:Active<Kind>) {
     active.dragging=true;this.root.classList.add('rail-dragging');active.item.element.classList.add('rail-drag-source');
     const bounds=active.item.element.getBoundingClientRect(),ghost=active.item.element.cloneNode(true) as HTMLElement;
-    ghost.classList.remove('rail-pressed','rail-selected','rail-drag-source');ghost.classList.add('rail-drag-ghost');ghost.removeAttribute('data-rail-key');ghost.setAttribute('aria-hidden','true');
+    ghost.classList.remove('rail-pressed','rail-selected','rail-drag-source');ghost.classList.add('rail-drag-ghost');ghost.removeAttribute('data-rail-key');ghost.setAttribute('aria-hidden','true');ghost.inert=true;
     ghost.style.width=`${bounds.width}px`;ghost.style.height=`${bounds.height}px`;
     // canvas 的 cloneNode 不复制视频帧像素；显式复制，虚影才与实际缩略卡一致。
-    const originals=active.item.element.querySelectorAll('canvas');ghost.querySelectorAll('canvas').forEach((canvas,index)=>{const original=originals[index];canvas.width=original.width;canvas.height=original.height;canvas.getContext('2d')?.drawImage(original,0,0);});
+    const originals=active.item.element.querySelectorAll('canvas');ghost.querySelectorAll('canvas').forEach((canvas,index)=>{const original=originals[index];canvas.width=original.width;canvas.height=original.height;if(canvas.width&&canvas.height)canvas.getContext('2d')?.drawImage(original,0,0);});
     const line=document.createElement('div');line.className='rail-insert-line';line.setAttribute('aria-hidden','true');
     this.root.append(ghost,line);active.ghost=ghost;active.line=line;this.tick();
   }
-  private preview(active:Active) {
+  private preview(active:Active<Kind>) {
     if(active.ghost)active.ghost.style.transform=`translate3d(${active.point.x-active.offset.x}px,${active.point.y-active.offset.y}px,0)`;
-    const root=active.viewport.getBoundingClientRect(),inside=active.point.x>=root.left&&active.point.x<=root.right&&active.point.y>=root.top&&active.point.y<=root.bottom;
-    const candidates=this.items.filter(item=>item.kind===active.item.kind&&item!==active.item&&item.sortable&&item.element.isConnected);
-    active.target=null;if(!inside||!candidates.length){if(active.line)active.line.hidden=true;return;}
-    let target=candidates[candidates.length-1],placement:RailPlacement='after';
-    for(const item of candidates){const bounds=item.element.getBoundingClientRect();if(active.point.y<bounds.top+bounds.height/2){target=item;placement='before';break;}}
-    active.target=target;active.placement=placement;
-    if(active.line){const bounds=target.element.getBoundingClientRect();active.line.hidden=false;active.line.style.left=`${Math.max(root.left,bounds.left)}px`;active.line.style.top=`${placement==='before'?bounds.top-5:bounds.bottom+5}px`;active.line.style.width=`${Math.min(root.right,bounds.right)-Math.max(root.left,bounds.left)}px`;}
+    const viewport=active.viewport.getBoundingClientRect(),list=active.list?.getBoundingClientRect()??viewport;
+    const root={left:Math.max(viewport.left,list.left),right:Math.min(viewport.right,list.right),top:Math.max(viewport.top,list.top),bottom:Math.min(viewport.bottom,list.bottom)};
+    const inside=active.point.x>=root.left&&active.point.x<=root.right&&active.point.y>=root.top&&active.point.y<=root.bottom;
+    const candidates=this.items.filter(item=>item.kind===active.item.kind&&item!==active.item&&item.sortable&&item.element.isConnected&&(!active.list||active.list.contains(item.element)));
+    active.target?.element.classList.remove('rail-drop-target');
+    active.target=null;
+    if(active.line)active.line.hidden=true;
+    if(!inside)return;
+    for(const item of candidates){
+      const bounds=item.element.getBoundingClientRect();
+      const y=active.point.y;
+      if(y<bounds.top-5 || y>bounds.bottom+5 || bounds.bottom<root.top || bounds.top>root.bottom)continue;
+      const edge=Math.min(14,bounds.height/4);
+      const placement:RailPlacement = y<bounds.top+edge?'before':y>bounds.bottom-edge?'after':'swap';
+      active.target=item;active.placement=placement;
+      if(placement==='swap') item.element.classList.add('rail-drop-target');
+      else if(active.line){active.line.hidden=false;active.line.style.left=`${Math.max(root.left,bounds.left)}px`;active.line.style.top=`${placement==='before'?bounds.top-3:bounds.bottom+3}px`;active.line.style.width=`${Math.min(root.right,bounds.right)-Math.max(root.left,bounds.left)}px`;}
+      break;
+    }
   }
   private tick=()=>{
     const active=this.active;if(!active?.dragging)return;
@@ -106,6 +128,7 @@ export class RailDragController {
   }
   private finish() {
     const active=this.active;if(!active)return;this.active=null;cancelAnimationFrame(this.frame);this.frame=0;
+    active.target?.element.classList.remove('rail-drop-target');
     this.root.classList.remove('rail-dragging');active.item.element.classList.remove('rail-pressed','rail-drag-source');active.ghost?.remove();active.line?.remove();
     if(this.root.hasPointerCapture(active.pointer))this.root.releasePointerCapture(active.pointer);
   }

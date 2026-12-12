@@ -11,8 +11,8 @@
 已有图形会话并安装 GTK3 / WebKitGTK 4.1 的 Ubuntu 24.04 x86_64，可以直接解压 portable 包运行，无需 sudo，也无需安装 Python、Node.js 或编译器：
 
 ```sh
-tar -xzf webcompare-desktop-0.1.2-linux-x64.tar.gz
-cd webcompare-desktop-0.1.2
+tar -xzf webcompare-desktop-0.1.3-linux-x64.tar.gz
+cd webcompare-desktop-0.1.3
 ./webcompare-desktop
 ```
 

@@ -1,0 +1,74 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Video difference pixel checks</title>
+<!-- Run npm run dev in frontend, then open /tests/video-difference.html on localhost. -->
+<pre id="result">Running</pre>
+<script type="module">
+import { videoDifference } from '../src/video-difference.ts';
+import { GpuEffects } from '../src/gpu-effects.js';
+
+const width = 256, height = 256;
+const ctx = new OffscreenCanvas(width, height).getContext('2d', {willReadFrequently: true});
+function read(image) {
+  ctx.drawImage(image, 0, 0);
+  return ctx.getImageData(0, 0, width, height).data;
+}
+
+function check(image, reference, name) {
+  const actual = read(image);
+  const i = actual.findIndex((value, i) => value !== reference[i]);
+  if (i !== -1) throw Error(name + ' at byte ' + i + ', got ' + actual[i] + ', expected ' + reference[i]);
+}
+
+function source(format, seed) {
+  const size = width * height;
+  if (format === 'bitmap') {
+    const pixels = new ImageData(width, height);
+    // Include transparency so blending the inputs would change the result.
+    pixels.data.forEach((_, i, data) => { data[i] = i * seed + (i >> 8); });
+    ctx.putImageData(pixels, 0, 0);
+    return ctx.canvas.transferToImageBitmap();
+  }
+  const bytes = new Uint8Array(size * 1.5);
+  bytes.forEach((_, i) => { bytes[i] = i * seed + (i >> 8); });
+  return new VideoFrame(bytes, {format, codedWidth: width, codedHeight: height, timestamp: 0});
+}
+
+const gpu = new GpuEffects();
+const result = document.querySelector('#result');
+try {
+  const webgl = gpu.initialize();
+  for (const format of ['I420', 'NV12', 'bitmap']) {
+    const left = source(format, 13), right = source(format, 23);
+    ctx.clearRect(0, 0, width, height);
+    const a = read(left);
+    ctx.clearRect(0, 0, width, height);
+    const b = read(right);
+    const expected = a.map((value, i) => i % 4 === 3 ? 255 : Math.abs(value - b[i]));
+    const diff = videoDifference(left, right, width, height);
+    check(diff, expected, format);
+    const reversed = videoDifference(right, left, width, height);
+    check(reversed, expected, format + ' reversed');
+    reversed.close();
+    if (webgl) {
+      for (const gain of [4, 3, 128, 1.5]) {
+        const lut = Uint8ClampedArray.from({length: 256}, (_, i) => i * gain);
+        const amplified = gpu.render(format, diff, lut, -1, true, Number.isInteger(gain) ? gain : 0);
+        if (!amplified) throw Error('WebGL failed on ' + format);
+        check(amplified, expected.map(value => lut[value]), format + ' gain ' + gain);
+        amplified.close();
+      }
+    }
+    diff.close();
+    left.close();
+    right.close();
+    gpu.release(format);
+  }
+  result.textContent = 'Passed I420, NV12 and bitmap. WebGL gain ' + (webgl ? 'passed' : 'unavailable');
+} catch (error) {
+  result.textContent = String(error);
+  throw error;
+} finally {
+  gpu.dispose();
+}
+</script>

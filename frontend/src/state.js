@@ -193,11 +193,7 @@ export function slotAssets(comparison, state) {
   return displayImageIndices(comparison,state).slice(page.start,page.end).map(index=>comparison.images[index]);
 }
 const videoSlotViews = new WeakMap();
-/** Repeated videos keep their original occurrence even when the page or display order changes.
- * @returns {Array<{key:string,id:string}|null>}
- */
-export function slotVideoAssets(comparison, state) {
-  if (!comparison) return [];
+function videoSlotView(comparison) {
   const {images,groups,assets}=comparison;
   let view=videoSlotViews.get(comparison);
   if (!view || view.images!==images || view.groups!==groups || view.assets!==assets) {
@@ -221,6 +217,21 @@ export function slotVideoAssets(comparison, state) {
     view={images,groups,assets,grouped,keys,assetIds};
     videoSlotViews.set(comparison,view);
   }
+  return view;
+}
+/** Original occurrence order, before applying grouping, page, or sort to the view. */
+export function videoOccurrenceKeys(comparison) {
+  const view=videoSlotView(comparison);
+  return comparison.groups?.length
+    ? (view.grouped?.groups??comparison.groups).map(group=>group.images)
+    : [view.keys??comparison.images];
+}
+/** Repeated videos keep their original occurrence even when the page or display order changes.
+ * @returns {Array<{key:string,id:string}|null>}
+ */
+export function slotVideoAssets(comparison, state) {
+  if (!comparison) return [];
+  const view=videoSlotView(comparison);
   let keys;
   if (view.keys) {
     const page=pageInfo(comparison,state.layout,state.group_index,state);
@@ -254,12 +265,39 @@ function normalizeRect(view) {
   return view && ['x','y','width','height'].every(k => Number.isFinite(view[k])) && view.width > 0 && view.height > 0
     ? { x: clamp(view.x, -100000, 100000, 0), y: clamp(view.y, -100000, 100000, 0), width: Math.min(100000,view.width), height: Math.min(100000,view.height) } : null;
 }
-export function normalizeViewState(input, slots = 1, pages = 1) {
-  const c = input || {}, view = normalizeRect(c.view);
-  const panels = Array.isArray(c.panels) ? c.panels.slice(0,Math.min(64,slots)).map(p => ({
+function normalizePanel(p) {
+  return {
     view: normalizeRect(p?.view), rotation: [0,1,2,3].includes(p?.rotation) ? p.rotation : 0,
     flip_x: p?.flip_x===true, flip_y: p?.flip_y===true, stretch: clamp(p?.stretch,.0001,10000,1),
-  })) : [];
+    ...(Number.isFinite(p?.exposure) ? {exposure: clamp(p.exposure,-8,8,0)} : {}),
+    ...(Number.isFinite(p?.gamma) ? {gamma: clamp(p.gamma,.1,4,1)} : {}),
+    ...(Number.isFinite(p?.gain) ? {gain: clamp(p.gain,1,128,4)} : {}),
+  };
+}
+export function hasPanelTone(panels) {
+  return panels?.some(p => p?.exposure != null || p?.gamma != null || p?.gain != null);
+}
+export function clearPanelTone(panels, key) {
+  return panels.map(panel => {
+    if (panel?.[key] == null) return panel;
+    const copy = {...panel};
+    delete copy[key];
+    return copy;
+  });
+}
+// A global edit replaces only that parameter. Selecting/deselecting is read-only.
+export function tonePatch(state, index, key, value) {
+  if (index === null) return {[key]: value, panels: clearPanelTone(state.panels, key)};
+  const panels = state.panels.slice();
+  while (panels.length <= index) panels.push(normalizePanel(null));
+  const panel = panels[index] = {...panels[index]};
+  if (value === state[key]) delete panel[key];
+  else panel[key] = value;
+  return {panels};
+}
+export function normalizeViewState(input, slots = 1, pages = 1) {
+  const c = input || {}, view = normalizeRect(c.view);
+  const panels = Array.isArray(c.panels) ? c.panels.slice(0,Math.min(64,slots)).map(normalizePanel) : [];
   return { version: 1,
     group_index: Math.trunc(clamp(Number(c.group_index), 0, Math.max(0,pages-1), 0)),
     mode: ['split','wipe','diff'].includes(c.mode) ? c.mode : 'split',

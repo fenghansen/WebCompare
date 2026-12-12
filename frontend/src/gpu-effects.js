@@ -12,18 +12,41 @@ precision highp float;
 uniform sampler2D source;
 uniform sampler2D lookup;
 uniform int channel;
+uniform float linearGain;
 varying vec2 uv;
 float mapped(float value) {
   return texture2D(lookup, vec2((floor(value * 255.0 + 0.5) + 0.5) / 256.0, 0.5)).r;
 }
 void main() {
   vec4 color = texture2D(source, uv);
+  if (linearGain > 0.0) {
+    gl_FragColor = vec4(color.rgb * linearGain, color.a);
+    return;
+  }
   vec3 result = vec3(mapped(color.r), mapped(color.g), mapped(color.b));
   if (channel == 0) result = vec3(result.r);
   if (channel == 1) result = vec3(result.g);
   if (channel == 2) result = vec3(result.b);
   gl_FragColor = vec4(result, color.a);
 }`;
+
+// Match Canvas2D's decoded orientation, ICC conversion and byte quantization once.
+function opaquePixels(bitmap, width, height) {
+  const source = document.createElement('canvas');
+  source.width = width;
+  source.height = height;
+  try {
+    const ctx = source.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(bitmap, 0, 0);
+    const pixels = ctx.getImageData(0, 0, width, height).data;
+    // Transparent images keep the CPU path to avoid extra premultiplication.
+    for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 255) return null;
+    return pixels;
+  } finally {
+    source.width = 0;
+    source.height = 0;
+  }
+}
 
 export class GpuEffects {
   constructor(onFailure = () => {}) {
@@ -80,6 +103,7 @@ export class GpuEffects {
       gl.enableVertexAttribArray(position); gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
       gl.uniform1i(gl.getUniformLocation(this.program, 'source'), 0);
       gl.uniform1i(gl.getUniformLocation(this.program, 'lookup'), 1);
+      this.linearGain = gl.getUniformLocation(this.program, 'linearGain');
       this.channel = gl.getUniformLocation(this.program, 'channel');
       gl.disable(gl.DITHER); gl.disable(gl.BLEND); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.lookup); this.textureParameters();
@@ -99,7 +123,7 @@ export class GpuEffects {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
-  render(key, bitmap, table, channel) {
+  render(key, bitmap, table, channel, videoDiff = false, linearGain = 0) {
     if (!this.initialize()) return false;
     const gl = this.gl, canvas = this.canvas;
     const width = bitmap.displayWidth ?? bitmap.width, height = bitmap.displayHeight ?? bitmap.height;
@@ -108,22 +132,15 @@ export class GpuEffects {
       let entry = this.textures.get(key);
       if (entry && entry.bitmap !== bitmap) { this.release(key); entry = null; }
       if (!entry) {
-        const source = document.createElement('canvas'); source.width = width; source.height = height;
-        let pixels;
-        try {
-          // Match Canvas2D's decoded orientation, ICC conversion and byte quantization once.
-          const ctx = source.getContext('2d', { willReadFrequently: true });
-          ctx.drawImage(bitmap, 0, 0); pixels = ctx.getImageData(0, 0, width, height).data;
-        } finally { source.width = 0; source.height = 0; }
-        // Transparent images keep the CPU path: extra premultiplication can change low-alpha bytes.
-        let opaque = true;
-        for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 255) { opaque = false; break; }
         entry = { bitmap, texture: null }; this.textures.set(key, entry);
-        if (!opaque) return false;
+        // Video differences are already opaque, oriented 8-bit Canvas2D bitmaps.
+        const pixels = videoDiff ? null : opaquePixels(bitmap, width, height);
+        if (!videoDiff && !pixels) return false;
         entry.texture = gl.createTexture();
         if (!entry.texture) throw new Error('Texture allocation failed');
         gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, entry.texture); this.textureParameters();
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        if (videoDiff) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+        else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
         if (gl.getError() !== gl.NO_ERROR) throw new Error('Texture upload failed');
       }
       if (!entry.texture) return false;
@@ -133,6 +150,7 @@ export class GpuEffects {
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, entry.texture);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.lookup);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.LUMINANCE, gl.UNSIGNED_BYTE, table);
+      gl.uniform1f(this.linearGain, linearGain);
       gl.uniform1i(this.channel, channel); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       if (gl.getError() !== gl.NO_ERROR) throw new Error('GPU draw failed');
       // Transfer the finished GPU surface instead of copying a full image through Canvas2D.

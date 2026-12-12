@@ -10,10 +10,10 @@ export type Session = {
   user: { id: string; username: string; display_name: string; role: Role };
   csrf: string; profile: 'cloud' | 'intranet'; mode: Mode; login_required: boolean; local_images?: boolean; local_nvdec?: boolean;
   nvdec_setup?: 'ready' | 'installable' | 'no_gpu' | 'disabled' | 'unsupported';
-  limits: { max_pixels: number | null; max_sources: number; max_files_per_source: number };
+  limits: { max_pixels: number | null; max_upload_bytes?: number | null; max_sources: number; max_files_per_source: number };
   workspace?: Workspace;
 };
-export type Providers = { mode: Mode; guest: boolean; local: boolean; login_required: boolean; guest_max_workspaces?: number; native_desktop?: boolean };
+export type Providers = { mode: Mode; profile?: Session['profile']; guest: boolean; local: boolean; login_required: boolean; guest_max_workspaces?: number; native_desktop?: boolean };
 export type Root = { id: string; label: string; path: string };
 export type Roots = { home: string | null; shortcuts: Root[]; areas?: Area[] };
 export type SSHAuthMethod = 'auto' | 'password' | 'key';
@@ -46,7 +46,7 @@ export type RawResolved = Omit<RawSettings,'bayer' | 'packing' | 'width' | 'heig
 export type RawMetadata = { resolved: RawResolved; source_dtype: string; source_shape: number[]; metadata_source: string[]; parameter_sources: Record<string,string>; warnings: string[] };
 export type Metadata = { width: number; height: number; bands: number; format: 'png' | 'jpeg' | 'webp' | 'raw'; has_alpha: boolean; has_icc: boolean; bit_depth: 8; raw?: RawMetadata };
 export type ViewRect = { x: number; y: number; width: number; height: number };
-export type PanelState = { view: ViewRect | null; rotation: number; flip_x: boolean; flip_y: boolean; stretch: number };
+export type PanelState = { view: ViewRect | null; rotation: number; flip_x: boolean; flip_y: boolean; stretch: number; exposure?: number; gamma?: number; gain?: number };
 export type ViewState = { version: 1; group_index: number; mode: 'split' | 'wipe' | 'diff'; direction: 1 | -1; diff_base: number; opacity: number; wipe: number; gain: number; channel: 'rgb' | 'r' | 'g' | 'b'; exposure: number; gamma: number; brightness_ref: number | null; layout: `${number}x${number}`; quality: 'auto' | 'high' | 'exact'; grouping: 'aligned' | 'within'; natural_sort: boolean; transposed?: boolean; view: ViewRect | null; panels: PanelState[]; raw?: RawSettings; video_frame?: number; video_offsets?: Record<string,number> };
 export type PageView = { view: ViewRect | null; panels?: PanelState[] };
 export type PageViews = Record<string, PageView>;

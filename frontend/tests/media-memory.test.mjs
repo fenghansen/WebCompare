@@ -36,3 +36,79 @@ test('unmeasurable browser memory adds no fixed cap',async()=>{
   const m=await fixture(()=>null);
   await m.withMediaMemory(16*1024**3,async()=>{});
 });
+
+test('a reclaimed history triggers a fresh reserve check before allocating', async () => {
+  let available = floor, attempts = 0;
+  const m = await fixture(() => available);
+  const result = await m.withMediaMemory(8, async () => ++attempts, () => {
+    available += 8;
+    return true;
+  });
+  assert.equal(result, 1);
+  assert.equal(m.reads(), 2);
+  await assert.rejects(m.withMediaMemory(9, async () => ++attempts, () => true), m.MediaMemoryError);
+  assert.equal(attempts, 1);
+});
+
+test('concurrent differences share one memory reading after the first one frees history', async () => {
+  let available = floor, reclaims = 0;
+  const m = await fixture(() => available);
+  const allocate = () => m.withMediaMemory(8, async () => true, () => {
+    if (reclaims) return false;
+    reclaims++;
+    available += 16;
+    return true;
+  });
+  assert.deepEqual(await Promise.all([allocate(), allocate()]), [true, true]);
+  assert.equal(reclaims, 1);
+  assert.equal(m.reads(), 2);
+});
+
+test('local history budget tracks actual headroom, outstanding allocations and idle pressure', async () => {
+  const MiB = 1024 ** 2;
+  let available = floor + 16 * 1024 * MiB;
+  const m = await fixture(() => available);
+  await m.checkMediaMemory();
+  assert.equal(m.videoHistoryBudget(true), 2048 * MiB);
+  await m.withMediaMemory(1024 * MiB, async () => {
+    assert.equal(m.videoHistoryBudget(true), 1920 * MiB);
+  });
+  assert.equal(m.videoHistoryBudget(true), 1920 * MiB);
+  assert.equal(m.videoHistoryBudget(false, 8), 1024 * MiB);
+  available = floor - 1;
+  await new Promise(resolve => setTimeout(resolve, 270));
+  await m.refreshVideoMemory();
+  assert.equal(m.videoHistoryBudget(true), 0);
+});
+
+test('remote and campus clients use device estimates, cloud keeps its pixel limit', async () => {
+  const m = await fixture(() => null);
+  await m.checkMediaMemory();
+  assert.equal(m.videoHistoryBudget(true, 8), 1024 ** 3);
+  assert.equal(m.videoHistoryBudget(false, 2), 256 * 1024 ** 2);
+  assert.equal(m.videoHistoryBudget(false), m.videoHistoryBudget(false, 4));
+  assert.equal(m.cloudVideoPixels, 24 * 1024 ** 2);
+});
+
+test('campus warning accounts for sources and timestamp sorting and asks once per page',async t=>{
+  const m = await fixture(()=>null);
+  const uhd = 3840 * 2160;
+  const original = globalThis.confirm;
+  t.after(()=>{if(original)globalThis.confirm=original;else delete globalThis.confirm;});
+  let prompts=0;
+  globalThis.confirm=()=>{prompts++;return true;};
+  assert.throws(()=>new m.CampusVideoBudget(1).check('large',7680*4320,0,true));
+  const page = new m.CampusVideoBudget(4);
+  for(let i=0;i<6;i++){
+    page.check(String(i),uhd,0);
+    page.check(String(i),uhd,500001);
+  }
+  assert.equal(prompts,0);
+  for(let i=6;i<12;i++)page.check(String(i),uhd,500001);
+  assert.equal(prompts,1);
+  const large = new m.CampusVideoBudget(32);
+  large.check('large',7680*4320,500001);
+  assert.equal(prompts,1);
+  globalThis.confirm=()=>false;
+  assert.throws(()=>new m.CampusVideoBudget(1).check('large',7680*4320,12345),m.MediaMemoryError);
+});

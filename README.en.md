@@ -24,6 +24,13 @@ Choose the first image as the difference reference and set the gain to **2**. Bl
 
 ![Absolute RGB differences against the top-left reference.](examples/screenshots/difference.webp)
 
+### Adjust a panel or change the order
+
+- Double-click a panel to adjust its exposure, gamma or difference gain. Press Esc to return to all panels and keep individual settings. If the field shows **Mixed**, editing it applies just that setting to all panels.
+- Drag a slider or type a value next to it. Press Enter or click elsewhere to apply it. Press Esc to cancel. On narrow screens, open **Controls** first.
+- Alt-click to keep the coordinates, channel values and a color swatch at the bottom right. The numbers show original image channels or converted RGB for RAW and video. The swatch includes the display adjustments and any difference effect at the time of sampling.
+- Drag a thumbnail onto the center of another to swap them, or onto an edge to insert it. Reordering a shared view is temporary. Reload to restore the original order.
+
 ## Video comparison
 
 In the top-left corner of the workbench, switch to **Video mode**. Open `examples/video` and select the four MP4 files in filename order. Open a **2 × 2** comparison. The sample places a subject from VideoMatte240K in a simple room with a window and floor. The four tiles show the composited `RGB` clip, the alpha matte `α`, `RGB × α`, and `RGB × (1 − α)`. Each clip has 15 frames and runs for one second. 【[Sample sources and processing](examples/video/README.md)】

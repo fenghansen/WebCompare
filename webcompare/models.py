@@ -95,6 +95,10 @@ class PanelState(StrictModel):
     flip_x: bool = False
     flip_y: bool = False
     stretch: float = Field(default=1, ge=0.0001, le=10000)
+    # Omitted values follow the shared setting and keep existing template hashes stable.
+    exposure: float | None = Field(default=None, ge=-8, le=8, exclude_if=lambda v: v is None)
+    gamma: float | None = Field(default=None, ge=0.1, le=4, exclude_if=lambda v: v is None)
+    gain: float | None = Field(default=None, ge=1, le=128, exclude_if=lambda v: v is None)
 
 
 class RawOptions(StrictModel):

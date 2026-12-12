@@ -1,5 +1,21 @@
 # 更新记录 / Changelog
 
+## 0.1.3
+
+### 更新内容
+
+- **多路播放与差分。** 并排播放时，各路按帧偏移对齐后再一起起播。差分播放逐帧预览，计算跟不上时放慢速度。暂停和单步恢复原分辨率，回看时复用已缓存的差分结果。
+- **缓存与大图。** 个人版和内网模式按设备内存保留近期画面，空闲时沿翻页方向预读一页图片。内网服务器按可用资源调整大图处理上限，单文件上传受剩余配额和磁盘空间约束。
+- **调节与取色。** 双击一格可单独调节曝光、伽马和差分增益，按 Esc 返回全局调节。滑条旁可直接输入数值。Alt + 单击取色，右下角同时显示坐标、通道值和颜色预览。
+- **拖动排序。** 拖到缩略图中央交换位置，拖到边缘插入。只读分享也能临时调整顺序，刷新后恢复。
+
+### Changes
+
+- **Playback and differences.** Side-by-side videos align to their frame offsets before starting together. Difference previews slow down to show every frame when processing falls behind. Pausing or stepping restores full resolution. Revisiting a frame reuses cached differences when available.
+- **Caching and large images.** Personal and intranet modes adapt the history size to device memory and preload one page of images in the browsing direction when idle. Intranet servers size image limits to available resources and allow uploads within the remaining quota and disk space.
+- **Adjustments and color sampling.** Double-click a tile to adjust its exposure, gamma or difference gain. Press Esc to return to global controls. Enter values beside the sliders. Alt-click to see coordinates, channel values and a color swatch.
+- **Reordering.** Drop on the center of a thumbnail to swap or on its edge to insert. You can reorder a read-only share locally. Reloading restores the original order.
+
 ## 0.1.2
 
 ### 更新内容

@@ -1,11 +1,10 @@
 """【模块】上传管线 — 单图流式上传与分享包导入的服务端入口
 
-功能说明：server 模式的两条写入口都收在这里：一是成员/管理员上传单张
-PNG、JPEG 或静态 WebP（访客不允许，访客只能导入分享包），二是任何人把 webcompare 分享
-zip 导入到自己的可写区域。两条路径共用同一套顺序：先按角色做写授权 →
-把请求体流式落到 <data_root>/.staging 下的一次性文件（0600，边收边限长）→
-嗅探魔数 → 向配额层预留额度 → 用注入的校验函数（默认是沙箱完整解码）确认
-这是张真图片 → 原子搬进目标区域 → 结清记账。任何一步失败都会回收预留并
+功能说明：server 模式的两条写入口都收在这里：成员和管理员可上传图片或视频，
+访客可把 WebCompare 分享包导入自己的可写区域。写授权后将请求体流式落到
+<data_root>/.staging 下的一次性文件（0600）。校园单文件上传在接收时预留额度，
+云端单文件和分享包在接收并检查内容后预留。图片由沙箱校验，视频检查容器头。
+校验后再把文件搬进目标区域、结清记账。任何一步失败都会回收预留并
 删掉临时文件，所以失败的上传既不留半份文件、也不占额度。
 
 本模块刻意不 import fastapi：请求体以 AsyncIterator[bytes] 传入，由 app 层
@@ -48,6 +47,10 @@ SHAREPACK_MAX_BYTES = 1024**3
 MAX_NAME_LENGTH = 200
 FILE_PERMISSION = 0o600
 DIR_PERMISSION = 0o700
+
+
+def single_upload_limit(profile: str) -> int | None:
+    return None if profile == "intranet" else UPLOAD_MAX_BYTES
 
 
 def _unlink(path: Path) -> None:
@@ -103,7 +106,7 @@ def default_validator(settings: Settings) -> Callable[[Path], dict]:
 async def stage_stream(
     body: AsyncIterator[bytes],
     staging_dir: Path,
-    max_bytes: int,
+    max_bytes: int | None,
     check_write: Callable[[int], None] | None = None,
 ) -> tuple[Path, int]:
     """功能说明：把请求体字节流写成一个临时文件，边收边限长。
@@ -121,7 +124,7 @@ async def stage_stream(
     输出/副作用：成功返回 (临时文件路径, 字节数)；失败不留文件。
     临时文件由调用方负责在成功或失败后清理。
     """
-    if max_bytes < 0:
+    if max_bytes is not None and max_bytes < 0:
         raise ValueError("max_bytes 不能为负")
     staging = Path(staging_dir)
     staging.mkdir(parents=True, exist_ok=True, mode=DIR_PERMISSION)
@@ -139,7 +142,7 @@ async def stage_stream(
             if not chunk:
                 continue
             total += len(chunk)
-            if total > max_bytes:
+            if max_bytes is not None and total > max_bytes:
                 raise FileError(f"上传内容超过上限：最多 {max_bytes} 字节", "UPLOAD_TOO_LARGE", 413)
             if check_write is not None:
                 check_write(len(chunk))
@@ -193,6 +196,7 @@ async def upload_image(
     filename: str,
     validate: Callable[[Path], dict] | None = None,
     media_kind: str = "image",
+    content_length: int | None = None,
 ) -> dict:
     """功能说明：完整执行一次媒体上传：授权 → 落盘 → 预留 → 校验 → 提交 → 记账。
 
@@ -205,10 +209,9 @@ async def upload_image(
     2. storage.authorize(user, "<dir>/<文件名>", "write") 对目标文件路径做写授权
        （挂载根只禁止对根自身的删/改名，往 rw 挂载根内放新文件是合法的内部管理），
        再解析目录并要求其已经存在（不自动建目录）；
-    3. 上限取“256 MiB”与“角色配额余量”的较小值，[stage_stream] 流式收进
-       <data_root>/.staging；
+    3. 校园先预留已声明的字节，或在无长度的流中按块预留；云端按固定上限和配额余量收流；
     4. 图片 [sniff_image] 或视频容器头必须与扩展名一致，不符即删档 422；临时文件补上目标扩展名，
-       quota.reserve(上传者, 实际字节) 预留额度；
+       云端在收流后预留实际字节；
     5. 图片在线程池跑注入的 validate（默认起子进程完整校验）；视频不在服务端解码；失败即
        回收预留并删档；
     6. 目标虚拟路径已存在（能 resolve 或已有 stored_files 行）即 409 不覆盖；
@@ -234,10 +237,31 @@ async def upload_image(
     real_dir = storage.resolve(directory)
     if not real_dir.is_dir():
         raise FileError("上传目标不是目录", "NOT_FOUND", 404)
-    max_bytes = _budget(settings, quota, user, UPLOAD_MAX_BYTES)
-    staged, size = await stage_stream(body, _staging_root(settings), max_bytes, quota.check_disk_floor)
+    hard_cap = single_upload_limit(settings.profile)
     reservation: str | None = None
+    staged: Path | None = None
     try:
+        if hard_cap is None:
+            # Known lengths reserve once. Chunked uploads take only the credit they use.
+            reservation = quota.reserve(owner_id, content_length if content_length is not None else 0)
+            upload_id = reservation
+            renew_at = time.monotonic() + 60
+
+            def check_chunk(count: int) -> None:
+                nonlocal renew_at
+                quota.check_disk_floor(count)
+                if content_length is None:
+                    quota.extend_upload(upload_id, count)
+                elif time.monotonic() >= renew_at:
+                    quota.extend_upload(upload_id, 0)
+                    renew_at = time.monotonic() + 60
+
+            staged, size = await stage_stream(body, _staging_root(settings), content_length, check_chunk)
+            if content_length is not None and size != content_length:
+                raise FileError("上传字节数与声明长度不符", "INVALID_UPLOAD_LENGTH", 400)
+        else:
+            max_bytes = _budget(settings, quota, user, hard_cap)
+            staged, size = await stage_stream(body, _staging_root(settings), max_bytes, quota.check_disk_floor)
         if media_kind == "video":
             # 仅确认容器头；解复用和解码交给浏览器，云端不启动视频解码任务。
             with staged.open("rb") as stream:
@@ -255,7 +279,8 @@ async def upload_image(
         # 沙箱要求“后缀与魔数一致”，而 stage_stream 落的是 <token>.part，
         # 因此在调用校验函数之前先补上声明的扩展名（同目录改名，代价极小）。
         staged = _align_staging_suffix(staged, name)
-        reservation = quota.reserve(owner_id, size)
+        if reservation is None:
+            reservation = quota.reserve(owner_id, size)
         placed: Path | None = None
         try:
             meta = {} if media_kind == "video" else await asyncio.to_thread(checked, staged)
@@ -270,11 +295,17 @@ async def upload_image(
                 if _virtual_exists(storage, quota, virtual):
                     raise FileError("目标位置已有同名文件，不覆盖", "NAME_EXISTS", 409)
                 dest = real_dir / name
-                quota.check_disk_floor(size)
+                if hard_cap is None:
+                    incoming = size if staged.stat().st_dev != real_dir.stat().st_dev else 0
+                    quota.check_disk_floor(incoming, directory=real_dir)
+                else:
+                    quota.check_disk_floor(size)
                 _place_file(staged, dest, mode=settings.content_file_mode)
                 placed = dest
+                if hard_cap is None:
+                    quota.check_disk_floor(0, directory=real_dir)
                 area, _rel = storage.area_of(virtual)
-                quota.commit(reservation, virtual, area, owner_id, size)
+                quota.commit(reservation, virtual, area, owner_id, size, already_written=hard_cap is None)
                 reservation = None
             meta = dict(meta or {})
             return {
@@ -290,11 +321,13 @@ async def upload_image(
                 with storage.mutation_lock:
                     _unlink(placed)
             raise
-        finally:
+    finally:
+        try:
             if reservation is not None:
                 quota.abort(reservation)
-    finally:
-        _unlink(staged)
+        finally:
+            if staged is not None:
+                _unlink(staged)
 
 
 async def import_sharepack(
